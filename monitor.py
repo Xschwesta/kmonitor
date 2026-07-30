@@ -1,62 +1,91 @@
 #!/usr/bin/env python3
 """
-KGEN Telegram Monitor v2 — BYBIT EDITION
-=========================================
-Bybit V5 API kullanır (Binance ABD IP engeli sorunu çözümü).
-Pozisyonun Binance'te açık kalır, sadece veri Bybit'ten çekilir.
-Fiyat farkları %0.1'in altında olduğu için PnL hesabı pratikte aynı kalır.
+KGEN Telegram Monitor v3 — SÜREKLİ SERVİS (systemd)
+====================================================
+Sürekli çalışır. Cron'a gerek yok.
 
-Tetiklenme:
-- Her 5 dakikada bir GitHub Actions cron ile çalışır
-- Anlık bildirimler: alarmlar, $2K+ likidasyonlar*, $5K+ balinalar, anomaliler
-- 4 saatlik raporlar: 07/11/15/19/23 TR
-- Günlük özet: 00 TR
+YENİ ÖZELLİKLER (v3):
+  • Kümülatif drift alarmı (30dk / 1s / 4s pencereleri)
+  • Ardışık mum sayacı (yavaş kanama tespiti)
+  • Zirveden geri çekilme (trailing drawdown)
+  • Likidasyon yakınlık bantları (mutlak fiyat)
+  • Gerçek likidasyonlar (WebSocket forceOrder — API key gerekmez)
+  • Telegram komutları (/durum /rapor /alarm /liqfiyat /bilgi ...)
+  • Haftalık özet (Pazartesi 03:00 TR)
+  • 4 saatlik raporda funding flip + long/short değişimi
 
-(*) Bybit V5 REST API'sinde public liquidations endpoint yok — sadece WS var.
-GitHub Actions cron tabanlı çalıştığı için canlı liquidations'ı dinleyemez.
-Onun yerine "büyük market satışları" anomali olarak yakalanır.
+KURULUM:
+  python3 monitor.py --install     → systemd servisini kurar ve başlatır
+  python3 monitor.py --test        → tek seferlik test çalıştırması
+  python3 monitor.py               → ön planda çalıştır (debug)
 """
 
 import os
 import sys
 import json
 import time
+import threading
 import datetime as dt
 import requests
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-# ============================================================
-# CONFIG
-# ============================================================
-TG_TOKEN = os.environ.get('TG_TOKEN', '')
-TG_CHAT  = os.environ.get('TG_CHAT', '')
+try:
+    import websocket  # websocket-client
+    HAS_WS = True
+except ImportError:
+    HAS_WS = False
 
-POS_ENTRY  = float(os.environ.get('POS_ENTRY', '0.1663'))
-POS_QTY    = float(os.environ.get('POS_QTY', '39120'))
-POS_MARGIN = float(os.environ.get('POS_MARGIN', '2840.67'))
-POS_TARGET = float(os.environ.get('POS_TARGET', '0.25'))
-ALARMS_JSON = os.environ.get('ALARMS', '[]')
-
-# KGEN düşük hacim için kalibre eşikler
-WHALE_HUGE      = 5000     # $5K+ tek işlem
-PRICE_SPIKE_PCT = 3.0      # 5dk'da %3+
-VOLUME_SPIKE_X  = 3.0      # son 5dk hacim, son 1 saat ortalamasının 3x'i
+# ============================================================
+# YOLLAR
+# ============================================================
+SCRIPT_DIR = Path(__file__).parent.resolve()
+SCRIPT_PATH = Path(__file__).resolve()
+CONFIG_FILE = SCRIPT_DIR / 'config.json'
+STATE_FILE = SCRIPT_DIR / 'state' / 'state.json'
+SERVICE_NAME = 'kgen-monitor'
+SERVICE_FILE = Path('/etc/systemd/system') / f'{SERVICE_NAME}.service'
 
 TR_TZ = ZoneInfo('Europe/Istanbul')
 SYMBOL = 'KGENUSDT'
+SYMBOL_LOWER = 'kgenusdt'
 COINGECKO_ID = 'kgen'
-CATEGORY = 'linear'  # USDT perpetual
-
-STATE_FILE = Path(__file__).parent / 'state' / 'state.json'
 
 # ============================================================
-# HELPERS
+# VARSAYILAN EŞİKLER
+# ============================================================
+DEFAULT_THRESHOLDS = {
+    "drift_30m": 3.0,
+    "drift_1h": 5.0,
+    "drift_4h": 8.0,
+    "streak_candles": 6,
+    "streak_min_move": 1.5,
+    "drawdown_levels": [5, 8, 12],
+    "whale_huge": 5000,
+    "liq_big": 2000,
+    "price_spike": 3.0,
+    "volume_spike_x": 3.0
+}
+
+DEFAULT_LIQ_BANDS = [0.1500, 0.1430, 0.1370]
+
+CFG_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
+
+# ============================================================
+# LOG
 # ============================================================
 def log(msg):
-    print(f'[{dt.datetime.now(TR_TZ).strftime("%H:%M:%S")}] {msg}', flush=True)
+    print(f'[{dt.datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M:%S")}] {msg}', flush=True)
+
+def now_tr():
+    return dt.datetime.now(TR_TZ)
 
 def fmt_usd(v):
+    try:
+        v = float(v)
+    except:
+        return '$0'
     if v >= 1_000_000:
         return f'${v/1_000_000:.2f}M'
     if v >= 1_000:
@@ -64,665 +93,1649 @@ def fmt_usd(v):
     return f'${v:.2f}'
 
 def fmt_price(v, dec=5):
-    return f'{v:.{dec}f}'
+    try:
+        return f'{float(v):.{dec}f}'
+    except:
+        return '?'
 
-def now_tr():
-    return dt.datetime.now(TR_TZ)
+# ============================================================
+# CONFIG
+# ============================================================
+def make_example_config():
+    return {
+        "tg_token": "BURAYA_TELEGRAM_BOT_TOKEN",
+        "tg_chat": "BURAYA_TELEGRAM_CHAT_ID",
+        "pos_entry": 0.1663,
+        "pos_qty": 39120,
+        "pos_margin": 2840.67,
+        "pos_target": 0.25,
+        "liq_price": 0.1210,
+        "liq_bands": DEFAULT_LIQ_BANDS,
+        "alarms": [],
+        "thresholds": DEFAULT_THRESHOLDS
+    }
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        with open(CONFIG_FILE, 'w') as f:
+            json.dump(make_example_config(), f, indent=2)
+        log(f'⚠️  config.json yok, örnek oluşturuldu: {CONFIG_FILE}')
+        log('⚠️  Düzenle ve tekrar çalıştır.')
+        sys.exit(1)
+    with open(CONFIG_FILE) as f:
+        cfg = json.load(f)
+    # Eksik alanları varsayılanla doldur (eski config'lerle uyum)
+    changed = False
+    if 'liq_price' not in cfg:
+        cfg['liq_price'] = 0.1210
+        changed = True
+    if 'liq_bands' not in cfg:
+        cfg['liq_bands'] = list(DEFAULT_LIQ_BANDS)
+        changed = True
+    if 'thresholds' not in cfg:
+        cfg['thresholds'] = dict(DEFAULT_THRESHOLDS)
+        changed = True
+    else:
+        for k, v in DEFAULT_THRESHOLDS.items():
+            if k not in cfg['thresholds']:
+                cfg['thresholds'][k] = v
+                changed = True
+    if 'alarms' not in cfg:
+        cfg['alarms'] = []
+        changed = True
+    if changed:
+        save_config(cfg)
+        log('ℹ️  config.json yeni alanlarla güncellendi')
+    return cfg
+
+def save_config(cfg):
+    with CFG_LOCK:
+        tmp = CONFIG_FILE.with_suffix('.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(cfg, f, indent=2)
+        tmp.replace(CONFIG_FILE)
+
+CFG = {}
+
+def T(key):
+    """Eşik değeri oku"""
+    return CFG.get('thresholds', {}).get(key, DEFAULT_THRESHOLDS.get(key))
 
 # ============================================================
 # STATE
 # ============================================================
+def blank_state():
+    return {
+        'last_4h_report': None,
+        'last_daily_report': None,
+        'last_weekly_report': None,
+        'fired_alarms': [],
+        'reported_whales': [],
+        'reported_liqs': [],
+        'drift_cooldown': {},
+        'streak_cooldown': 0,
+        'drawdown_fired': [],
+        'recovery_fired': [],
+        'liq_band_fired': {},
+        'last_funding_rate': None,
+        'last_ls_ratio': None,
+        'tg_offset': 0,
+        'session_start': time.time(),
+        'week_start_pnl': None,
+        'alert_counter': {},
+    }
+
 def load_state():
     if not STATE_FILE.exists():
-        return {
-            'last_4h_report': None,
-            'last_daily_report': None,
-            'fired_alarms': [],
-            'reported_anomalies': [],
-            'reported_whales': [],
-        }
+        return blank_state()
     try:
         with open(STATE_FILE) as f:
-            return json.load(f)
+            s = json.load(f)
+        base = blank_state()
+        base.update(s)
+        return base
     except Exception as e:
-        log(f'State load hata: {e} — yeni state ile başlıyorum')
-        return {'last_4h_report':None,'last_daily_report':None,'fired_alarms':[],'reported_anomalies':[],'reported_whales':[]}
+        log(f'State okunamadı ({e}) — sıfırdan başlıyorum')
+        return blank_state()
 
 def save_state(s):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, 'w') as f:
-        json.dump(s, f, indent=2)
+    with STATE_LOCK:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix('.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(s, f, indent=2)
+        tmp.replace(STATE_FILE)
+
+STATE = {}
 
 # ============================================================
 # TELEGRAM
 # ============================================================
 def tg_send(text, silent=False):
-    if not TG_TOKEN or not TG_CHAT:
-        log('⚠️  TG_TOKEN veya TG_CHAT yok — atlandı')
+    token = CFG.get('tg_token', '')
+    chat = CFG.get('tg_chat', '')
+    if not token or not chat or 'BURAYA' in str(token):
+        log('⚠️  Telegram ayarı yok — mesaj atlandı')
         return False
-    url = f'https://api.telegram.org/bot{TG_TOKEN}/sendMessage'
     try:
-        r = requests.post(url, json={
-            'chat_id': TG_CHAT,
-            'text': text,
-            'parse_mode': 'HTML',
-            'disable_web_page_preview': True,
-            'disable_notification': silent
-        }, timeout=10)
-        ok = r.json().get('ok', False)
-        if not ok:
+        r = requests.post(
+            f'https://api.telegram.org/bot{token}/sendMessage',
+            json={
+                'chat_id': chat,
+                'text': text,
+                'parse_mode': 'HTML',
+                'disable_web_page_preview': True,
+                'disable_notification': silent
+            }, timeout=15)
+        j = r.json()
+        if not j.get('ok'):
             log(f'❌ TG hata: {r.text[:200]}')
-        return ok
+            return False
+        return True
     except Exception as e:
         log(f'❌ TG istisna: {e}')
         return False
 
-# ============================================================
-# BYBIT V5 API
-# ============================================================
-BYBIT_API = 'https://api.bybit.com'
-
-def bybit_get(path, params=None):
-    """Bybit V5 GET helper. Returns 'result' içeriği veya None."""
+def tg_get_updates(offset, timeout=25):
+    token = CFG.get('tg_token', '')
+    if not token or 'BURAYA' in str(token):
+        return []
     try:
-        r = requests.get(f'{BYBIT_API}{path}', params=params or {}, timeout=10)
-        if r.status_code == 200:
-            data = r.json()
-            if data.get('retCode') == 0:
-                return data.get('result')
-            log(f'Bybit {path} retCode={data.get("retCode")} msg={data.get("retMsg","")}')
-        else:
-            log(f'Bybit {path} HTTP {r.status_code}: {r.text[:120]}')
-    except Exception as e:
-        log(f'Bybit {path} hata: {e}')
-    return None
+        r = requests.get(
+            f'https://api.telegram.org/bot{token}/getUpdates',
+            params={'offset': offset, 'timeout': timeout},
+            timeout=timeout + 10)
+        j = r.json()
+        if j.get('ok'):
+            return j.get('result', [])
+    except Exception:
+        pass
+    return []
 
-def get_ticker():
-    """KGEN ticker — fiyat, 24h, OI, funding rate hepsi burada"""
-    res = bybit_get('/v5/market/tickers', {'category': CATEGORY, 'symbol': SYMBOL})
-    if res and res.get('list'):
-        return res['list'][0]
+# ============================================================
+# BINANCE REST
+# ============================================================
+BFAPI = 'https://fapi.binance.com'
+
+def bget(path, params=None, quiet=False):
+    try:
+        r = requests.get(f'{BFAPI}{path}', params=params or {}, timeout=12)
+        if r.status_code == 200:
+            return r.json()
+        if not quiet:
+            log(f'Binance {path} HTTP {r.status_code}: {r.text[:120]}')
+    except Exception as e:
+        if not quiet:
+            log(f'Binance {path} hata: {e}')
     return None
 
 def get_price():
-    t = get_ticker()
-    return float(t.get('lastPrice', 0)) if t else None
+    d = bget('/fapi/v1/ticker/price', {'symbol': SYMBOL})
+    try:
+        return float(d['price']) if d else None
+    except:
+        return None
 
-def get_klines(interval, limit=200):
-    """Bybit kline. interval: '5','15','60','240','D'.
-    Response: list ters sırada (en yeni ilk). Çevirmek lazım.
-    Format: [start, open, high, low, close, volume, turnover]"""
-    res = bybit_get('/v5/market/kline', {
-        'category': CATEGORY,
-        'symbol': SYMBOL,
-        'interval': str(interval),
-        'limit': limit
-    })
-    if res and res.get('list'):
-        # Bybit yeniden eskiye sıralı veriyor - eskiden yeniye çevir
-        return list(reversed(res['list']))
-    return []
+def get_24h_stats():
+    return bget('/fapi/v1/ticker/24hr', {'symbol': SYMBOL})
 
-def get_recent_trades(limit=1000):
-    """Son public trades. Bybit max 1000 verir.
-    Format: {execId, symbol, price, size, side ('Buy'|'Sell'), time}"""
-    res = bybit_get('/v5/market/recent-trade', {
-        'category': CATEGORY,
-        'symbol': SYMBOL,
-        'limit': limit
-    })
-    if res and res.get('list'):
-        return res['list']
-    return []
+def get_funding():
+    return bget('/fapi/v1/premiumIndex', {'symbol': SYMBOL})
 
-def get_long_short(period='1h'):
-    """Top trader long/short ratio. period: 5min,15min,30min,1h,4h,1d"""
-    res = bybit_get('/v5/market/account-ratio', {
-        'category': CATEGORY,
-        'symbol': SYMBOL,
-        'period': period,
-        'limit': 1
-    })
-    if res and res.get('list'):
-        return res['list'][0]
-    return None
+def get_klines(interval, limit=100):
+    return bget('/fapi/v1/klines', {'symbol': SYMBOL, 'interval': interval, 'limit': limit})
 
-def get_funding_history(limit=1):
-    res = bybit_get('/v5/market/funding/history', {
-        'category': CATEGORY,
-        'symbol': SYMBOL,
-        'limit': limit
-    })
-    if res and res.get('list'):
-        return res['list']
-    return []
+def get_long_short():
+    d = bget('/futures/data/topLongShortAccountRatio',
+             {'symbol': SYMBOL, 'period': '5m', 'limit': 1})
+    return d[0] if d else None
 
-# ============================================================
-# COINGECKO (Market Cap)
-# ============================================================
+def get_agg_trades(start_ms, end_ms, limit=1000):
+    return bget('/fapi/v1/aggTrades', {
+        'symbol': SYMBOL, 'startTime': start_ms,
+        'endTime': end_ms, 'limit': limit})
+
 def get_market_cap():
     try:
         r = requests.get(
             f'https://api.coingecko.com/api/v3/coins/{COINGECKO_ID}',
-            params={'localization':'false','tickers':'false','community_data':'false','developer_data':'false'},
-            timeout=10
-        )
+            params={'localization': 'false', 'tickers': 'false',
+                    'community_data': 'false', 'developer_data': 'false'},
+            timeout=12)
         if r.status_code == 200:
-            d = r.json()
-            md = d.get('market_data', {})
+            md = r.json().get('market_data', {})
             return {
                 'mcap': md.get('market_cap', {}).get('usd', 0),
                 'fdv': md.get('fully_diluted_valuation', {}).get('usd', 0),
                 'supply_circ': md.get('circulating_supply', 0),
-                'supply_total': md.get('total_supply', 0),
                 'rank': md.get('market_cap_rank', 0),
-                'change_24h': md.get('price_change_percentage_24h', 0),
                 'source': 'coingecko'
             }
-        log(f'CoinGecko HTTP {r.status_code}')
     except Exception as e:
         log(f'CoinGecko hata: {e}')
-    # Fallback: Bybit fiyat × tahmini supply
     p = get_price()
     if p:
-        circ = 200_000_000
-        return {
-            'mcap': p * circ,
-            'fdv': p * 1_000_000_000,
-            'supply_circ': circ,
-            'supply_total': 1_000_000_000,
-            'rank': 0,
-            'change_24h': 0,
-            'source': 'fallback'
-        }
+        return {'mcap': p * 200_000_000, 'fdv': p * 1_000_000_000,
+                'supply_circ': 200_000_000, 'rank': 0, 'source': 'fallback'}
     return None
 
 # ============================================================
-# ANLIK BİLDİRİMLER
+# POZİSYON HESAPLARI
 # ============================================================
-def check_alarms(state, price, pnl):
+def calc_pnl(price):
+    entry = float(CFG.get('pos_entry', 0))
+    qty = float(CFG.get('pos_qty', 0))
+    return (price - entry) * qty
+
+def calc_roe(price):
+    margin = float(CFG.get('pos_margin', 0))
+    if margin <= 0:
+        return 0.0
+    return (calc_pnl(price) / margin) * 100
+
+def liq_distance_pct(price):
+    liq = float(CFG.get('liq_price', 0))
+    if liq <= 0 or price <= 0:
+        return None
+    return ((price - liq) / price) * 100
+
+def alert_count(key):
+    STATE.setdefault('alert_counter', {})
+    STATE['alert_counter'][key] = STATE['alert_counter'].get(key, 0) + 1
+
+# ============================================================
+# HAREKET TESPİTİ — DRIFT / STREAK / DRAWDOWN
+# ============================================================
+def analyze_movement(klines):
+    """klines: 5m mumlar, eskiden yeniye. Tespit edilen sinyalleri döndürür."""
+    signals = []
+    if not klines or len(klines) < 12:
+        return signals
+
+    now = time.time()
+    closes = [float(k[4]) for k in klines]
+    opens = [float(k[1]) for k in klines]
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    current = closes[-1]
+
+    # ---------- 1) KÜMÜLATİF DRIFT ----------
+    windows = [
+        ('30m', 6, T('drift_30m'), 1800, '30 dakika'),
+        ('1h', 12, T('drift_1h'), 3600, '1 saat'),
+        ('4h', 48, T('drift_4h'), 7200, '4 saat'),
+    ]
+    cooldowns = STATE.setdefault('drift_cooldown', {})
+    for name, bars, threshold, cooldown_sec, label in windows:
+        if len(klines) < bars:
+            continue
+        window_open = opens[-bars]
+        if window_open <= 0:
+            continue
+        change = ((current - window_open) / window_open) * 100
+        if abs(change) < threshold:
+            continue
+        direction = 'up' if change > 0 else 'down'
+        ck = f'{name}_{direction}'
+        if now - cooldowns.get(ck, 0) < cooldown_sec:
+            continue
+        cooldowns[ck] = now
+        arrow = '📈' if change > 0 else '📉'
+        signals.append({
+            'kind': 'drift',
+            'text': f'{arrow} <b>{label}</b> içinde <b>{change:+.2f}%</b> '
+                    f'({fmt_price(window_open)} → {fmt_price(current)})'
+        })
+        alert_count('drift')
+
+    # ---------- 2) ARDIŞIK MUM SAYACI ----------
+    streak_needed = int(T('streak_candles'))
+    min_move = float(T('streak_min_move'))
+    if now - STATE.get('streak_cooldown', 0) > 1800:
+        # Son mumdan geriye doğru aynı yönde kaç mum var?
+        def candle_dir(i):
+            if closes[i] > opens[i]:
+                return 1
+            if closes[i] < opens[i]:
+                return -1
+            return 0
+        last_dir = candle_dir(len(klines) - 1)
+        if last_dir != 0:
+            streak = 1
+            i = len(klines) - 2
+            while i >= 0 and candle_dir(i) == last_dir:
+                streak += 1
+                i -= 1
+            if streak >= streak_needed:
+                span_open = opens[len(klines) - streak]
+                if span_open > 0:
+                    total_move = ((current - span_open) / span_open) * 100
+                    if abs(total_move) >= min_move:
+                        STATE['streak_cooldown'] = now
+                        word = 'yeşil' if last_dir > 0 else 'kırmızı'
+                        emoji = '🟢' if last_dir > 0 else '🔴'
+                        minutes = streak * 5
+                        signals.append({
+                            'kind': 'streak',
+                            'text': f'{emoji} <b>{streak} mum</b> üst üste {word} '
+                                    f'({minutes} dakika kesintisiz) · toplam <b>{total_move:+.2f}%</b>'
+                        })
+                        alert_count('streak')
+
+    # ---------- 3) ZİRVEDEN GERİ ÇEKİLME / DİPTEN TOPARLANMA ----------
+    period_high = max(highs)
+    period_low = min(lows)
+    levels = T('drawdown_levels') or [5, 8, 12]
+
+    dd_fired = STATE.setdefault('drawdown_fired', [])
+    rec_fired = STATE.setdefault('recovery_fired', [])
+
+    # Yeni zirve yapıldıysa geri çekilme kademelerini sıfırla
+    if current >= period_high * 0.999:
+        if dd_fired:
+            STATE['drawdown_fired'] = []
+            dd_fired = STATE['drawdown_fired']
+    if current <= period_low * 1.001:
+        if rec_fired:
+            STATE['recovery_fired'] = []
+            rec_fired = STATE['recovery_fired']
+
+    if period_high > 0:
+        dd = ((period_high - current) / period_high) * 100
+        reached = [lvl for lvl in levels if dd >= lvl]
+        if reached:
+            highest = max(reached)
+            if highest not in dd_fired:
+                # Bu kademe ve altındakileri işaretle — tekrar çalmasın
+                for lvl in reached:
+                    if lvl not in dd_fired:
+                        dd_fired.append(lvl)
+                signals.append({
+                    'kind': 'drawdown',
+                    'text': f'🔻 4 saatlik zirveden <b>-{dd:.2f}%</b> geri çekilme '
+                            f'(tepe {fmt_price(period_high)} → {fmt_price(current)})'
+                })
+                alert_count('drawdown')
+
+    if period_low > 0:
+        rec = ((current - period_low) / period_low) * 100
+        reached = [lvl for lvl in levels if rec >= lvl]
+        if reached:
+            highest = max(reached)
+            if highest not in rec_fired:
+                for lvl in reached:
+                    if lvl not in rec_fired:
+                        rec_fired.append(lvl)
+                signals.append({
+                    'kind': 'recovery',
+                    'text': f'🔺 4 saatlik dipten <b>+{rec:.2f}%</b> toparlanma '
+                            f'(dip {fmt_price(period_low)} → {fmt_price(current)})'
+                })
+                alert_count('recovery')
+
+    # ---------- 4) ANİ SPIKE (eski davranış korunuyor) ----------
     try:
-        alarms = json.loads(ALARMS_JSON)
+        o = opens[-1]
+        c = closes[-1]
+        if o > 0:
+            spike = ((c - o) / o) * 100
+            if abs(spike) >= float(T('price_spike')):
+                ck = 'spike_' + str(klines[-1][0])
+                cds = STATE.setdefault('drift_cooldown', {})
+                if ck not in cds:
+                    cds[ck] = now
+                    arrow = '🚀' if spike > 0 else '⚡'
+                    signals.append({
+                        'kind': 'spike',
+                        'text': f'{arrow} Son 5 dakikada <b>{spike:+.2f}%</b> ani hareket'
+                    })
+                    alert_count('spike')
+        # Hacim spike
+        vols = [float(k[5]) for k in klines]
+        if len(vols) >= 13:
+            last_vol = vols[-1]
+            avg_vol = sum(vols[-13:-1]) / 12
+            if avg_vol > 0 and last_vol >= avg_vol * float(T('volume_spike_x')):
+                ck = 'vol_' + str(klines[-1][0])
+                cds = STATE.setdefault('drift_cooldown', {})
+                if ck not in cds:
+                    cds[ck] = now
+                    mult = last_vol / avg_vol
+                    signals.append({
+                        'kind': 'volume',
+                        'text': f'📊 Hacim normalin <b>{mult:.1f}x</b>\'i '
+                                f'(son 5 dakika)'
+                    })
+                    alert_count('volume')
+    except Exception:
+        pass
+
+    # Eski cooldown kayıtlarını temizle (state şişmesin)
+    cds = STATE.get('drift_cooldown', {})
+    if len(cds) > 80:
+        items = sorted(cds.items(), key=lambda kv: kv[1])
+        STATE['drift_cooldown'] = dict(items[-40:])
+
+    return signals
+
+def send_movement_alert(signals, price):
+    """Birden çok sinyali TEK mesajda gönder."""
+    if not signals:
+        return
+    pnl = calc_pnl(price)
+    roe = calc_roe(price)
+    ld = liq_distance_pct(price)
+
+    msg = '⚠️ <b>KGEN HAREKET UYARISI</b>\n'
+    msg += f'<i>{now_tr().strftime("%d.%m.%Y · %H:%M")}</i>\n'
+    msg += '━━━━━━━━━━━━━━━━━\n\n'
+    for s in signals:
+        msg += f'• {s["text"]}\n'
+    msg += f'\n💵 Anlık: <b>${fmt_price(price)}</b>\n'
+    msg += f'💰 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b> · ROE: <b>{roe:+.2f}%</b>\n'
+    if ld is not None:
+        msg += f'🛡 Liq mesafesi: <b>{ld:.1f}%</b> (${fmt_price(CFG.get("liq_price"))})'
+    tg_send(msg)
+    kinds = ','.join(s['kind'] for s in signals)
+    log(f'⚠️  Hareket uyarısı gönderildi: {kinds}')
+
+# ============================================================
+# LİKİDASYON YAKINLIK BANTLARI
+# ============================================================
+def check_liq_bands(price):
+    bands = CFG.get('liq_bands') or DEFAULT_LIQ_BANDS
+    try:
+        bands = sorted([float(b) for b in bands], reverse=True)
     except:
-        alarms = []
+        return
+    if len(bands) < 1:
+        return
+
+    labels = ['🟡 BİLGİ', '🟠 DİKKAT', '🔴 ACİL']
+    now = time.time()
+    fired = STATE.setdefault('liq_band_fired', {})
+
+    # 1) Fiyat toparlandıysa bantları yeniden kur (%2 marj ile)
+    for idx, band in enumerate(bands):
+        key = f'band_{idx}'
+        if fired.get(key) and price > band * 1.02:
+            fired[key] = 0
+
+    # 2) Geçilen bantlardan EN KRİTİĞİNİ bul (bantlar büyükten küçüğe sıralı)
+    crossed = [(idx, b) for idx, b in enumerate(bands) if price <= b]
+    if not crossed:
+        return
+    idx, band = crossed[-1]  # en derin/en kritik bant
+    key = f'band_{idx}'
+    label = labels[idx] if idx < len(labels) else '⚠️ UYARI'
+    is_urgent = (idx == len(bands) - 1)
+
+    last = fired.get(key, 0)
+    # Acil bant 30 dk'da bir tekrarlar, diğerleri bir kez
+    repeat_ok = is_urgent and last and (now - last > 1800)
+    if last and not repeat_ok:
+        return
+
+    fired[key] = now
+    pnl = calc_pnl(price)
+    roe = calc_roe(price)
+    liq = float(CFG.get('liq_price', 0))
+    dist = liq_distance_pct(price)
+
+    msg = f'{label} <b>LİKİDASYON YAKINLIĞI</b>\n'
+    msg += '━━━━━━━━━━━━━━━━━\n\n'
+    msg += f'📉 Fiyat <b>${fmt_price(band)}</b> bandının altına indi\n'
+    msg += f'💵 Anlık: <b>${fmt_price(price)}</b>\n'
+    msg += f'☠️ Liq fiyatı: <b>${fmt_price(liq)}</b>\n'
+    if dist is not None:
+        msg += f'📏 Mesafe: <b>{dist:.1f}%</b>\n'
+    msg += f'\n💰 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b> · ROE: <b>{roe:+.2f}%</b>'
+    if is_urgent:
+        msg += '\n\n🚨 <b>Acil bölgedesin — pozisyonu gözden geçir.</b>'
+    tg_send(msg)
+    log(f'🛡 Liq bant uyarısı: {band}')
+    alert_count('liq_band')
+
+# ============================================================
+# FİYAT / PnL ALARMLARI
+# ============================================================
+def check_alarms(price):
+    alarms = CFG.get('alarms') or []
     if not alarms:
         return
-    fired = state.get('fired_alarms', [])
+    pnl = calc_pnl(price)
+    fired = STATE.setdefault('fired_alarms', [])
+    changed = False
     for a in alarms:
-        key = f"{a.get('type')}:{a.get('target')}"
+        try:
+            atype = a.get('type')
+            target = float(a.get('target'))
+        except:
+            continue
+        key = f'{atype}:{target}'
         if key in fired:
             continue
-        triggered = False
-        atype = a.get('type')
-        target = float(a.get('target'))
+        hit = False
         if atype == 'up' and price >= target:
-            triggered = True
+            hit = True
         elif atype == 'down' and price <= target:
-            triggered = True
+            hit = True
         elif atype == 'pnl':
             if target >= 0 and pnl >= target:
-                triggered = True
+                hit = True
             elif target < 0 and pnl <= target:
-                triggered = True
-        if triggered:
+                hit = True
+        if hit:
             if atype == 'pnl':
-                msg = (f'🚨 <b>KGEN ALARM TETİKLENDİ</b>\n\n'
-                       f'💰 PnL Hedefi: <b>{"+" if target>=0 else "-"}${abs(target):.2f}</b>\n'
+                msg = (f'🚨 <b>KGEN ALARM</b>\n\n'
+                       f'💰 PnL hedefi: <b>{"+" if target>=0 else "-"}${abs(target):.2f}</b>\n'
                        f'📊 Anlık PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b>\n'
-                       f'💵 Anlık Fiyat: <b>${fmt_price(price)}</b>\n'
+                       f'💵 Fiyat: <b>${fmt_price(price)}</b>\n'
                        f'⏰ {now_tr().strftime("%H:%M:%S")}')
             else:
                 arrow = '📈' if atype == 'up' else '📉'
                 action = 'yukarı geçti' if atype == 'up' else 'aşağı düştü'
-                msg = (f'🚨 <b>KGEN ALARM TETİKLENDİ</b>\n\n'
+                msg = (f'🚨 <b>KGEN ALARM</b>\n\n'
                        f'{arrow} Fiyat <b>{action}</b>\n'
                        f'🎯 Hedef: <b>${fmt_price(target)}</b>\n'
                        f'💵 Anlık: <b>${fmt_price(price)}</b>\n'
                        f'⏰ {now_tr().strftime("%H:%M:%S")}')
             tg_send(msg)
             fired.append(key)
-            log(f'🔔 Alarm: {key}')
-    state['fired_alarms'] = fired
+            changed = True
+            log(f'🔔 Alarm tetiklendi: {key}')
+            alert_count('alarm')
+    if changed:
+        STATE['fired_alarms'] = fired
 
-def check_huge_whales(state):
-    """Son public trades'den $5K+ tek işlemleri yakala"""
-    trades = get_recent_trades(1000)
-    if not trades:
-        return
-    # Son 5 dakikadaki trade'lere odaklan
-    cutoff = int(time.time() * 1000) - 5 * 60 * 1000
-    reported = set(state.get('reported_whales', []))
-    new_reported = list(reported)
+# ============================================================
+# BALİNA TESPİTİ (REST yedek — WS ana kaynak)
+# ============================================================
+def check_whales_rest():
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - 3 * 60 * 1000
+    trades = get_agg_trades(start_ms, end_ms, 1000) or []
+    threshold = float(T('whale_huge'))
+    reported = set(STATE.setdefault('reported_whales', []))
+    new_list = list(reported)
     for t in trades:
+        tid = str(t.get('a', ''))
+        if tid in reported:
+            continue
         try:
-            tid = str(t.get('execId', ''))
-            tt = int(t.get('time', 0))
-            if tt < cutoff:
-                continue
-            if tid in reported:
-                continue
-            p = float(t.get('price'))
-            q = float(t.get('size'))
+            p = float(t['p']); q = float(t['q'])
             value = p * q
-            if value >= WHALE_HUGE:
-                side = t.get('side', '').upper()  # 'BUY' or 'SELL'
-                is_sell = (side == 'SELL')
+            if value >= threshold:
+                is_sell = t.get('m', False)
                 emoji = '🔴' if is_sell else '🟢'
-                side_text = 'SATIŞ' if is_sell else 'ALIŞ'
-                msg = (f'🐋 <b>KGEN SÜPER BALİNA</b>\n\n'
-                       f'{emoji} <b>{side_text}</b>\n'
-                       f'💰 Değer: <b>{fmt_usd(value)}</b>\n'
-                       f'💵 Fiyat: <b>${fmt_price(p)}</b>\n'
-                       f'📦 Miktar: {q:,.0f} KGEN\n'
-                       f'⏰ {dt.datetime.fromtimestamp(tt/1000, TR_TZ).strftime("%H:%M:%S")}')
-                tg_send(msg)
-                log(f'🐋 Balina: {side_text} {fmt_usd(value)}')
-            new_reported.append(tid)
+                side = 'SATIŞ' if is_sell else 'ALIŞ'
+                tt = int(t.get('T', end_ms))
+                tg_send(f'🐋 <b>KGEN SÜPER BALİNA</b>\n\n'
+                        f'{emoji} <b>{side}</b>\n'
+                        f'💰 Değer: <b>{fmt_usd(value)}</b>\n'
+                        f'💵 Fiyat: <b>${fmt_price(p)}</b>\n'
+                        f'📦 Miktar: {q:,.0f} KGEN\n'
+                        f'⏰ {dt.datetime.fromtimestamp(tt/1000, TR_TZ).strftime("%H:%M:%S")}')
+                log(f'🐋 Balina: {side} {fmt_usd(value)}')
+                alert_count('whale')
+            new_list.append(tid)
         except Exception:
             continue
-    state['reported_whales'] = new_reported[-500:]
-
-def check_anomalies(state):
-    """Fiyat spike, hacim spike"""
-    klines = get_klines('5', 13)
-    if len(klines) < 13:
-        return
-    last = klines[-1]
-    prev_hour = klines[-13:-1]
-    # Bybit kline format: [start, open, high, low, close, volume, turnover]
-    try:
-        last_start = str(last[0])
-        o = float(last[1])
-        c = float(last[4])
-        last_vol = float(last[5])
-    except (IndexError, ValueError, TypeError):
-        return
-
-    reported = state.get('reported_anomalies', [])
-
-    # Fiyat spike
-    if o > 0:
-        change_pct = ((c - o) / o) * 100
-        if abs(change_pct) >= PRICE_SPIKE_PCT:
-            key = f"price_{last_start}"
-            if key not in reported:
-                arrow = '🚀' if change_pct > 0 else '🔻'
-                msg = (f'⚡ <b>KGEN FİYAT SPIKE</b>\n\n'
-                       f'{arrow} Son 5dk: <b>{change_pct:+.2f}%</b>\n'
-                       f'📂 Açılış: ${fmt_price(o)}\n'
-                       f'📁 Kapanış: ${fmt_price(c)}\n'
-                       f'⏰ {now_tr().strftime("%H:%M")}')
-                tg_send(msg)
-                reported.append(key)
-                log(f'⚡ Fiyat spike: {change_pct:+.2f}%')
-
-    # Hacim spike
-    avg_vol = sum(float(k[5]) for k in prev_hour) / len(prev_hour)
-    if avg_vol > 0 and last_vol >= avg_vol * VOLUME_SPIKE_X:
-        key = f"vol_{last_start}"
-        if key not in reported:
-            mult = last_vol / avg_vol
-            msg = (f'⚡ <b>KGEN HACİM SPIKE</b>\n\n'
-                   f'📊 Son 5dk hacmi normal saatlik ortalamanın <b>{mult:.1f}x</b>\'i\n'
-                   f'💵 Anlık fiyat: ${fmt_price(c)}\n'
-                   f'⏰ {now_tr().strftime("%H:%M")}\n\n'
-                   f'<i>Bir şey oluyor — kontrol et.</i>')
-            tg_send(msg)
-            reported.append(key)
-            log(f'⚡ Hacim spike: {mult:.1f}x')
-
-    state['reported_anomalies'] = reported[-50:]
+    STATE['reported_whales'] = new_list[-800:]
 
 # ============================================================
-# 4-HOUR REPORT
+# WEBSOCKET — GERÇEK LİKİDASYONLAR
 # ============================================================
+def ws_thread():
+    if not HAS_WS:
+        log('⚠️  websocket-client yok — canlı likidasyon takibi kapalı')
+        return
+    url = f'wss://fstream.binance.com/stream?streams={SYMBOL_LOWER}@forceOrder'
+
+    def on_message(_ws, message):
+        try:
+            data = json.loads(message)
+            d = data.get('data', {})
+            if d.get('e') != 'forceOrder':
+                return
+            o = d.get('o', {})
+            if str(o.get('s', '')).upper() != SYMBOL:
+                return
+            p = float(o.get('ap') or o.get('p') or 0)
+            q = float(o.get('q') or 0)
+            value = p * q
+            if value < float(T('liq_big')):
+                return
+            side = str(o.get('S', '')).upper()
+            pos_side = 'LONG' if side == 'SELL' else 'SHORT'
+            emoji = '🔴' if pos_side == 'LONG' else '🟢'
+            urgency = '🚨' if value >= 5000 else '⚡'
+            tg_send(f'{urgency} <b>KGEN LİKİDASYON</b>\n\n'
+                    f'{emoji} <b>{pos_side}</b> pozisyon kapatıldı\n'
+                    f'💰 Değer: <b>{fmt_usd(value)}</b>\n'
+                    f'💵 Fiyat: <b>${fmt_price(p)}</b>\n'
+                    f'⏰ {now_tr().strftime("%H:%M:%S")}')
+            log(f'💥 Likidasyon: {pos_side} {fmt_usd(value)}')
+            alert_count('liquidation')
+        except Exception as e:
+            log(f'WS mesaj hata: {e}')
+
+    def on_error(_ws, err):
+        log(f'WS hata: {err}')
+
+    while True:
+        try:
+            log('🔌 Likidasyon WebSocket bağlanıyor...')
+            ws = websocket.WebSocketApp(url, on_message=on_message, on_error=on_error)
+            ws.run_forever(ping_interval=180, ping_timeout=20)
+        except Exception as e:
+            log(f'WS döngü hata: {e}')
+        log('🔌 WS koptu, 20 saniye sonra tekrar denenecek')
+        time.sleep(20)
+
+# ============================================================
+# RAPORLAR
+# ============================================================
+def fetch_trades_window(hours):
+    """Belirtilen saat aralığındaki tüm aggTrade'leri sayfalı çeker."""
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - int(hours * 3600 * 1000)
+    out = []
+    cursor = start_ms
+    guard = 0
+    while cursor < end_ms and guard < 25:
+        chunk = get_agg_trades(cursor, end_ms, 1000) or []
+        if not chunk:
+            break
+        out.extend(chunk)
+        if len(chunk) < 1000:
+            break
+        nxt = chunk[-1].get('T', cursor) + 1
+        if nxt <= cursor:
+            break
+        cursor = nxt
+        guard += 1
+        time.sleep(0.12)
+    return out
+
+def summarize_trades(trades):
+    big_buy = {'value': 0, 'price': 0, 'time': 0}
+    big_sell = {'value': 0, 'price': 0, 'time': 0}
+    bc = sc = 0
+    bv = sv = 0.0
+    for t in trades:
+        try:
+            p = float(t['p']); q = float(t['q'])
+            v = p * q
+            if t.get('m', False):
+                sc += 1; sv += v
+                if v > big_sell['value']:
+                    big_sell = {'value': v, 'price': p, 'time': t.get('T', 0)}
+            else:
+                bc += 1; bv += v
+                if v > big_buy['value']:
+                    big_buy = {'value': v, 'price': p, 'time': t.get('T', 0)}
+        except:
+            continue
+    return big_buy, big_sell, bc, sc, bv, sv
+
+def ls_sentiment(ratio):
+    if ratio > 1.5:
+        return '🐂 Aşırı LONG'
+    if ratio > 1.1:
+        return '📈 LONG ağırlıklı'
+    if ratio > 0.9:
+        return '⚖️ Dengeli'
+    if ratio > 0.66:
+        return '📉 SHORT ağırlıklı'
+    return '🐻 Aşırı SHORT'
+
 def build_4h_report():
     log('📊 4 saatlik rapor hazırlanıyor...')
-
-    # 4 saatlik 5dk mumları (48 mum)
-    klines = get_klines('5', 48)
-    if not klines or len(klines) < 10:
-        log('⚠️ Yeterli kline yok')
+    klines = get_klines('5m', 48) or []
+    if len(klines) < 10:
         return None
-
     open_price = float(klines[0][1])
     close_price = float(klines[-1][4])
-    change_pct = ((close_price - open_price) / open_price) * 100 if open_price > 0 else 0
+    change = ((close_price - open_price) / open_price) * 100 if open_price else 0
     high = max(float(k[2]) for k in klines)
     low = min(float(k[3]) for k in klines)
 
-    # Recent trades (max 1000) - 4 saati tam yakalayamayabilir ama deneriz
-    trades = get_recent_trades(1000)
-    cutoff_ms = int(time.time() * 1000) - 4 * 60 * 60 * 1000
+    trades = fetch_trades_window(4)
+    big_buy, big_sell, bc, sc, bv, sv = summarize_trades(trades)
 
-    biggest_buy = {'value': 0, 'price': 0, 'qty': 0, 'time': 0}
-    biggest_sell = {'value': 0, 'price': 0, 'qty': 0, 'time': 0}
-    buy_count = 0
-    sell_count = 0
-    buy_volume = 0.0
-    sell_volume = 0.0
-    actual_period_ms = 4 * 60 * 60 * 1000  # default
-    if trades:
-        oldest_ms = int(trades[-1].get('time', cutoff_ms))
-        if oldest_ms > cutoff_ms:
-            actual_period_ms = int(time.time() * 1000) - oldest_ms
+    fund = get_funding() or {}
+    try:
+        frate = float(fund.get('lastFundingRate', 0)) * 100
+    except:
+        frate = 0.0
+    try:
+        nfund = int(fund.get('nextFundingTime', 0))
+    except:
+        nfund = 0
 
-    for t in trades:
-        try:
-            tt = int(t.get('time', 0))
-            if tt < cutoff_ms:
-                continue
-            p = float(t['price'])
-            q = float(t['size'])
-            v = p * q
-            side = t.get('side', '').upper()  # 'BUY' / 'SELL'
-            is_sell = (side == 'SELL')
-            if is_sell:
-                sell_count += 1
-                sell_volume += v
-                if v > biggest_sell['value']:
-                    biggest_sell = {'value': v, 'price': p, 'qty': q, 'time': tt}
-            else:
-                buy_count += 1
-                buy_volume += v
-                if v > biggest_buy['value']:
-                    biggest_buy = {'value': v, 'price': p, 'qty': q, 'time': tt}
-        except:
-            continue
-
-    # Funding & ticker
-    ticker = get_ticker()
-    funding_rate = 0
-    next_funding = 0
-    if ticker:
-        try:
-            funding_rate = float(ticker.get('fundingRate', 0)) * 100
-            next_funding = int(ticker.get('nextFundingTime', 0))
-        except:
-            pass
-
-    # Long/Short
-    ls = get_long_short('1h')
+    ls = get_long_short()
     if ls:
         try:
-            buy_ratio = float(ls.get('buyRatio', 0))
-            sell_ratio = float(ls.get('sellRatio', 0))
-            long_pct = buy_ratio * 100
-            short_pct = sell_ratio * 100
-            ls_ratio = (buy_ratio / sell_ratio) if sell_ratio > 0 else 0
+            long_pct = float(ls.get('longAccount', 0)) * 100
+            short_pct = float(ls.get('shortAccount', 0)) * 100
+            lsr = float(ls.get('longShortRatio', 1))
         except:
-            long_pct = short_pct = ls_ratio = 0
+            long_pct = short_pct = lsr = 0
     else:
-        long_pct = short_pct = ls_ratio = 0
+        long_pct = short_pct = lsr = 0
 
-    # Market cap
     mc = get_market_cap()
 
-    # FORMAT
-    arrow = '📈' if change_pct >= 0 else '📉'
-    color = '🟢' if change_pct >= 0 else '🔴'
-    msg = f'{arrow} <b>KGEN 4 SAATLİK RAPOR</b>\n'
-    msg += f'<i>{now_tr().strftime("%d.%m.%Y · %H:%M")}</i>\n'
-    msg += f'━━━━━━━━━━━━━━━━━\n\n'
+    arrow = '📈' if change >= 0 else '📉'
+    dot = '🟢' if change >= 0 else '🔴'
 
-    # 1) Fiyat değişimi
-    msg += f'<b>📊 4 SAATLİK DEĞİŞİM</b>\n'
-    msg += f'{color} <b>{change_pct:+.2f}%</b>\n'
-    msg += f'📂 Başlangıç: <code>${fmt_price(open_price)}</code>\n'
-    msg += f'📁 Şimdi: <code>${fmt_price(close_price)}</code>\n'
-    msg += f'⬆️ En yüksek: <code>${fmt_price(high)}</code>\n'
-    msg += f'⬇️ En düşük: <code>${fmt_price(low)}</code>\n\n'
+    m = f'{arrow} <b>KGEN 4 SAATLİK RAPOR</b>\n'
+    m += f'<i>{now_tr().strftime("%d.%m.%Y · %H:%M")}</i>\n'
+    m += '━━━━━━━━━━━━━━━━━\n\n'
 
-    # 2) En büyük alış/satış
-    msg += f'<b>🏆 EN BÜYÜK İŞLEMLER</b>\n'
-    if biggest_buy['value'] > 0:
-        bb_time = dt.datetime.fromtimestamp(biggest_buy['time']/1000, TR_TZ).strftime("%H:%M")
-        msg += f'🟢 Alış: <b>{fmt_usd(biggest_buy["value"])}</b> @ ${fmt_price(biggest_buy["price"])} ({bb_time})\n'
+    m += '<b>📊 4 SAATLİK DEĞİŞİM</b>\n'
+    m += f'{dot} <b>{change:+.2f}%</b>\n'
+    m += f'📂 Başlangıç: <code>${fmt_price(open_price)}</code>\n'
+    m += f'📁 Şimdi: <code>${fmt_price(close_price)}</code>\n'
+    m += f'⬆️ En yüksek: <code>${fmt_price(high)}</code>\n'
+    m += f'⬇️ En düşük: <code>${fmt_price(low)}</code>\n\n'
+
+    m += '<b>🏆 EN BÜYÜK İŞLEMLER</b>\n'
+    if big_buy['value'] > 0:
+        t1 = dt.datetime.fromtimestamp(big_buy['time']/1000, TR_TZ).strftime('%H:%M')
+        m += f'🟢 Alış: <b>{fmt_usd(big_buy["value"])}</b> @ ${fmt_price(big_buy["price"])} ({t1})\n'
     else:
-        msg += f'🟢 Alış: <i>kayıt yok</i>\n'
-    if biggest_sell['value'] > 0:
-        bs_time = dt.datetime.fromtimestamp(biggest_sell['time']/1000, TR_TZ).strftime("%H:%M")
-        msg += f'🔴 Satış: <b>{fmt_usd(biggest_sell["value"])}</b> @ ${fmt_price(biggest_sell["price"])} ({bs_time})\n'
+        m += '🟢 Alış: <i>kayıt yok</i>\n'
+    if big_sell['value'] > 0:
+        t2 = dt.datetime.fromtimestamp(big_sell['time']/1000, TR_TZ).strftime('%H:%M')
+        m += f'🔴 Satış: <b>{fmt_usd(big_sell["value"])}</b> @ ${fmt_price(big_sell["price"])} ({t2})\n'
     else:
-        msg += f'🔴 Satış: <i>kayıt yok</i>\n'
-    msg += '\n'
+        m += '🔴 Satış: <i>kayıt yok</i>\n'
+    m += '\n'
 
-    # 3) İşlem sayıları
-    total = buy_count + sell_count
-    buy_pct_t = (buy_count / total * 100) if total > 0 else 0
-    sell_pct_t = (sell_count / total * 100) if total > 0 else 0
-    msg += f'<b>📋 İŞLEM SAYILARI</b>\n'
-    msg += f'🟢 Alış: <b>{buy_count:,}</b> ({buy_pct_t:.1f}%) · {fmt_usd(buy_volume)}\n'
-    msg += f'🔴 Satış: <b>{sell_count:,}</b> ({sell_pct_t:.1f}%) · {fmt_usd(sell_volume)}\n'
-    msg += f'📦 Toplam: <b>{total:,}</b> işlem · {fmt_usd(buy_volume + sell_volume)}\n'
-    # Veri sınırlama uyarısı
-    if total >= 1000:
-        msg += f'<i>⚠️ Bybit max 1000 trade veriyor — gerçek sayı daha yüksek olabilir</i>\n'
-    elif actual_period_ms < 4 * 60 * 60 * 1000 and total > 800:
-        h = actual_period_ms / 3_600_000
-        msg += f'<i>ℹ️ Veri son {h:.1f} saati kapsıyor (1000 trade limiti)</i>\n'
-    msg += '\n'
+    total = bc + sc
+    bpct = (bc / total * 100) if total else 0
+    spct = (sc / total * 100) if total else 0
+    m += '<b>📋 İŞLEM SAYILARI</b>\n'
+    m += f'🟢 Alış: <b>{bc:,}</b> ({bpct:.1f}%) · {fmt_usd(bv)}\n'
+    m += f'🔴 Satış: <b>{sc:,}</b> ({spct:.1f}%) · {fmt_usd(sv)}\n'
+    m += f'📦 Toplam: <b>{total:,}</b> işlem · {fmt_usd(bv+sv)}\n\n'
 
-    # 4) Funding
-    msg += f'<b>💸 FUNDING RATE</b>\n'
-    msg += f'Oran: <b>{funding_rate:+.4f}%</b>\n'
-    if funding_rate > 0:
-        msg += f'➡️ <b>LONG\'lar SHORT\'lara ödüyor</b> 🔴\n'
-    elif funding_rate < 0:
-        msg += f'➡️ <b>SHORT\'lar LONG\'lara ödüyor</b> 🟢\n'
+    # ---- FUNDING + FLIP ----
+    m += '<b>💸 FUNDING RATE</b>\n'
+    m += f'Oran: <b>{frate:+.4f}%</b>\n'
+    if frate > 0:
+        m += '➡️ <b>LONG\'lar SHORT\'lara ödüyor</b> 🔴\n'
+    elif frate < 0:
+        m += '➡️ <b>SHORT\'lar LONG\'lara ödüyor</b> 🟢\n'
     else:
-        msg += f'➡️ Nötr\n'
-    if next_funding:
-        nf = dt.datetime.fromtimestamp(next_funding/1000, TR_TZ)
-        msg += f'⏳ Sonraki: <code>{nf.strftime("%H:%M")}</code>\n'
-    msg += '\n'
-
-    # 5) Long/Short
-    msg += f'<b>⚖️ LONG / SHORT ORANI</b>\n'
-    if ls:
-        if ls_ratio > 1.5:
-            sentiment = '🐂 Aşırı LONG'
-        elif ls_ratio > 1.1:
-            sentiment = '📈 LONG ağırlıklı'
-        elif ls_ratio > 0.9:
-            sentiment = '⚖️ Dengeli'
-        elif ls_ratio > 0.66:
-            sentiment = '📉 SHORT ağırlıklı'
+        m += '➡️ Nötr\n'
+    prev_f = STATE.get('last_funding_rate')
+    if prev_f is not None:
+        diff = frate - prev_f
+        if (prev_f > 0 and frate < 0) or (prev_f < 0 and frate > 0):
+            yon = 'SHORT ödüyor' if frate < 0 else 'LONG ödüyor'
+            eski = 'LONG ödüyordu' if prev_f > 0 else 'SHORT ödüyordu'
+            m += f'⚠️ <b>YÖN DEĞİŞTİ:</b> {eski} → {yon}\n'
         else:
-            sentiment = '🐻 Aşırı SHORT'
-        msg += f'🟢 Long: <b>{long_pct:.1f}%</b>\n'
-        msg += f'🔴 Short: <b>{short_pct:.1f}%</b>\n'
-        msg += f'🎯 Oran: <code>{ls_ratio:.3f}</code> — {sentiment}\n\n'
-    else:
-        msg += f'<i>Veri alınamadı</i>\n\n'
+            m += f'📊 Önceki rapor: {prev_f:+.4f}% ({diff:+.4f} değişim)\n'
+    STATE['last_funding_rate'] = frate
+    if nfund:
+        m += f'⏳ Sonraki: <code>{dt.datetime.fromtimestamp(nfund/1000, TR_TZ).strftime("%H:%M")}</code>\n'
+    m += '\n'
 
-    # 6) Market cap
-    msg += f'<b>💼 MARKET CAP</b>\n'
+    # ---- LONG/SHORT + DEĞİŞİM ----
+    m += '<b>⚖️ LONG / SHORT ORANI</b>\n'
+    if ls:
+        m += f'🟢 Long: <b>{long_pct:.1f}%</b>\n'
+        m += f'🔴 Short: <b>{short_pct:.1f}%</b>\n'
+        m += f'🎯 Oran: <code>{lsr:.3f}</code> — {ls_sentiment(lsr)}\n'
+        prev_ls = STATE.get('last_ls_ratio')
+        if prev_ls:
+            d = lsr - prev_ls
+            if (prev_ls < 1.0 <= lsr) or (prev_ls >= 1.0 > lsr):
+                taraf = 'LONG tarafına' if lsr >= 1.0 else 'SHORT tarafına'
+                m += f'⚠️ <b>DENGE DEĞİŞTİ:</b> {prev_ls:.3f} → {lsr:.3f} ({taraf} geçti)\n'
+            else:
+                nasil = 'long baskısı arttı' if d > 0 else 'long baskısı azaldı'
+                m += f'📊 Önceki rapor: {prev_ls:.3f} → {lsr:.3f} ({nasil})\n'
+        STATE['last_ls_ratio'] = lsr
+        m += '\n'
+    else:
+        m += '<i>Veri alınamadı</i>\n\n'
+
+    m += '<b>💼 MARKET CAP</b>\n'
     if mc and mc.get('mcap'):
-        msg += f'💵 MC: <b>{fmt_usd(mc["mcap"])}</b>'
+        m += f'💵 MC: <b>{fmt_usd(mc["mcap"])}</b>'
         if mc.get('rank'):
-            msg += f' (#{mc["rank"]})'
-        msg += '\n'
-        msg += f'🔢 FDV: {fmt_usd(mc.get("fdv", 0))}\n'
-        msg += f'📊 Dolaşımdaki: {mc.get("supply_circ", 0):,.0f} KGEN'
+            m += f' (#{mc["rank"]})'
+        m += '\n'
+        m += f'🔢 FDV: {fmt_usd(mc.get("fdv", 0))}\n'
+        m += f'📊 Dolaşımdaki: {mc.get("supply_circ", 0):,.0f} KGEN'
         if mc.get('source') == 'fallback':
-            msg += f'\n<i>⚠️ Tahmini (CoinGecko erişilemedi)</i>'
-        msg += '\n'
+            m += '\n<i>⚠️ Tahmini (CoinGecko erişilemedi)</i>'
+        m += '\n'
     else:
-        msg += f'<i>Veri alınamadı</i>\n'
+        m += '<i>Veri alınamadı</i>\n'
 
-    # Bonus: pozisyon durumu
-    if close_price > 0:
-        pnl = (close_price - POS_ENTRY) * POS_QTY
-        roe = (pnl / POS_MARGIN) * 100 if POS_MARGIN > 0 else 0
-        msg += f'\n<b>💼 POZİSYON</b>\n'
-        msg += f'PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b> · '
-        msg += f'ROE: <b>{roe:+.2f}%</b>\n'
+    # ---- POZİSYON + LIQ ----
+    pnl = calc_pnl(close_price)
+    roe = calc_roe(close_price)
+    ld = liq_distance_pct(close_price)
+    m += '\n<b>💼 POZİSYON</b>\n'
+    m += f'PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b> · ROE: <b>{roe:+.2f}%</b>\n'
+    if ld is not None:
+        shield = '🟢' if ld > 25 else '🟡' if ld > 15 else '🔴'
+        m += f'{shield} Liq mesafesi: <b>{ld:.1f}%</b> (${fmt_price(CFG.get("liq_price"))})\n'
 
-    return msg
+    return m
 
-# ============================================================
-# DAILY REPORT
-# ============================================================
 def build_daily_report():
     log('📅 Günlük rapor hazırlanıyor...')
-
-    ticker = get_ticker()
-    if not ticker:
-        return None
-
+    s = get_24h_stats() or {}
     try:
-        close_price = float(ticker.get('lastPrice', 0))
-        prev24 = float(ticker.get('prevPrice24h', 0))
-        high = float(ticker.get('highPrice24h', 0))
-        low = float(ticker.get('lowPrice24h', 0))
-        change_pct = float(ticker.get('price24hPcnt', 0)) * 100
-        volume = float(ticker.get('turnover24h', 0))  # USDT cinsinden
-        funding_rate = float(ticker.get('fundingRate', 0)) * 100
+        open_price = float(s.get('openPrice', 0))
+        close_price = float(s.get('lastPrice', 0))
+        high = float(s.get('highPrice', 0))
+        low = float(s.get('lowPrice', 0))
+        volume = float(s.get('quoteVolume', 0))
+        change = float(s.get('priceChangePercent', 0))
+        count = int(s.get('count', 0))
     except:
         return None
 
-    ls = get_long_short('1d')
-    if ls:
-        try:
-            buy_ratio = float(ls.get('buyRatio', 0))
-            sell_ratio = float(ls.get('sellRatio', 0))
-            long_pct = buy_ratio * 100
-            short_pct = sell_ratio * 100
-            ls_ratio = (buy_ratio / sell_ratio) if sell_ratio > 0 else 0
-        except:
-            long_pct = short_pct = ls_ratio = 0
-    else:
-        long_pct = short_pct = ls_ratio = 0
+    fund = get_funding() or {}
+    try:
+        frate = float(fund.get('lastFundingRate', 0)) * 100
+    except:
+        frate = 0.0
 
+    ls = get_long_short()
     mc = get_market_cap()
 
-    arrow = '📈' if change_pct >= 0 else '📉'
-    color = '🟢' if change_pct >= 0 else '🔴'
+    arrow = '📈' if change >= 0 else '📉'
+    dot = '🟢' if change >= 0 else '🔴'
 
-    msg = f'📅 <b>KGEN GÜNLÜK ÖZET</b>\n'
-    msg += f'<i>{now_tr().strftime("%d.%m.%Y")} kapanışı</i>\n'
-    msg += f'━━━━━━━━━━━━━━━━━\n\n'
+    m = '📅 <b>KGEN GÜNLÜK ÖZET</b>\n'
+    m += f'<i>{now_tr().strftime("%d.%m.%Y")} kapanışı</i>\n'
+    m += '━━━━━━━━━━━━━━━━━\n\n'
+    m += f'<b>{arrow} 24 SAATLİK PERFORMANS</b>\n'
+    m += f'{dot} <b>{change:+.2f}%</b>\n'
+    m += f'📂 Açılış: <code>${fmt_price(open_price)}</code>\n'
+    m += f'📁 Kapanış: <code>${fmt_price(close_price)}</code>\n'
+    m += f'⬆️ Tepe: <code>${fmt_price(high)}</code>\n'
+    m += f'⬇️ Dip: <code>${fmt_price(low)}</code>\n'
+    m += f'📊 Hacim: <b>{fmt_usd(volume)}</b>\n'
+    m += f'📋 Toplam işlem: <b>{count:,}</b>\n\n'
 
-    msg += f'<b>{arrow} 24 SAATLİK PERFORMANS</b>\n'
-    msg += f'{color} <b>{change_pct:+.2f}%</b>\n'
-    msg += f'📂 Açılış: <code>${fmt_price(prev24)}</code>\n'
-    msg += f'📁 Kapanış: <code>${fmt_price(close_price)}</code>\n'
-    msg += f'⬆️ Tepe: <code>${fmt_price(high)}</code>\n'
-    msg += f'⬇️ Dip: <code>${fmt_price(low)}</code>\n'
-    msg += f'📊 Hacim: <b>{fmt_usd(volume)}</b>\n\n'
+    m += '<b>💸 FUNDING RATE</b>\n'
+    m += f'<b>{frate:+.4f}%</b> — '
+    m += 'LONG\'lar ödüyor 🔴\n\n' if frate > 0 else ('SHORT\'lar ödüyor 🟢\n\n' if frate < 0 else 'Nötr\n\n')
 
-    msg += f'<b>💸 FUNDING RATE</b>\n'
-    msg += f'<b>{funding_rate:+.4f}%</b> — '
-    if funding_rate > 0:
-        msg += f'LONG\'lar ödüyor 🔴\n\n'
-    elif funding_rate < 0:
-        msg += f'SHORT\'lar ödüyor 🟢\n\n'
-    else:
-        msg += f'Nötr\n\n'
-
-    msg += f'<b>⚖️ LONG / SHORT</b>\n'
     if ls:
-        msg += f'🟢 Long: <b>{long_pct:.1f}%</b> · 🔴 Short: <b>{short_pct:.1f}%</b>\n'
-        msg += f'🎯 Oran: <code>{ls_ratio:.3f}</code>\n\n'
+        try:
+            lp = float(ls.get('longAccount', 0)) * 100
+            sp = float(ls.get('shortAccount', 0)) * 100
+            lsr = float(ls.get('longShortRatio', 1))
+            m += '<b>⚖️ LONG / SHORT</b>\n'
+            m += f'🟢 Long: <b>{lp:.1f}%</b> · 🔴 Short: <b>{sp:.1f}%</b>\n'
+            m += f'🎯 Oran: <code>{lsr:.3f}</code> — {ls_sentiment(lsr)}\n\n'
+        except:
+            pass
 
-    msg += f'<b>💼 MARKET CAP</b>\n'
     if mc and mc.get('mcap'):
-        msg += f'💵 MC: <b>{fmt_usd(mc["mcap"])}</b>'
+        m += '<b>💼 MARKET CAP</b>\n'
+        m += f'💵 MC: <b>{fmt_usd(mc["mcap"])}</b>'
         if mc.get('rank'):
-            msg += f' (#{mc["rank"]})'
-        msg += '\n'
-        msg += f'📊 Dolaşımdaki: {mc.get("supply_circ", 0):,.0f} KGEN\n'
+            m += f' (#{mc["rank"]})'
+        m += '\n'
+        m += f'📊 Dolaşımdaki: {mc.get("supply_circ", 0):,.0f} KGEN\n'
+
+    # Günün uyarı istatistiği
+    ac = STATE.get('alert_counter', {})
+    if ac:
+        toplam = sum(ac.values())
+        m += f'\n<b>🔔 BUGÜNKÜ UYARILAR</b>\n'
+        m += f'Toplam <b>{toplam}</b> bildirim\n'
+        parts = []
+        names = {'drift': 'hareket', 'streak': 'seri', 'drawdown': 'geri çekilme',
+                 'recovery': 'toparlanma', 'whale': 'balina', 'liquidation': 'likidasyon',
+                 'alarm': 'alarm', 'liq_band': 'liq uyarısı', 'spike': 'spike',
+                 'volume': 'hacim', 'gec': 'diğer'}
+        for k, v in sorted(ac.items(), key=lambda kv: -kv[1]):
+            parts.append(f'{names.get(k, k)}: {v}')
+        m += '<i>' + ' · '.join(parts) + '</i>\n'
+    STATE['alert_counter'] = {}
 
     if close_price > 0:
-        pnl = (close_price - POS_ENTRY) * POS_QTY
-        roe = (pnl / POS_MARGIN) * 100 if POS_MARGIN > 0 else 0
-        msg += f'\n<b>💼 POZİSYON DURUMU</b>\n'
-        msg += f'💵 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b>\n'
-        msg += f'📊 ROE: <b>{roe:+.2f}%</b>\n'
-        msg += f'🎯 Hedef: ${fmt_price(POS_TARGET)} ('
-        msg += f'{((POS_TARGET-close_price)/close_price*100):+.1f}% uzakta)\n'
+        pnl = calc_pnl(close_price)
+        roe = calc_roe(close_price)
+        ld = liq_distance_pct(close_price)
+        target = float(CFG.get('pos_target', 0))
+        m += '\n<b>💼 POZİSYON DURUMU</b>\n'
+        m += f'💵 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b>\n'
+        m += f'📊 ROE: <b>{roe:+.2f}%</b>\n'
+        if target > 0:
+            m += f'🎯 Hedef: ${fmt_price(target)} ({((target-close_price)/close_price*100):+.1f}% uzakta)\n'
+        if ld is not None:
+            shield = '🟢' if ld > 25 else '🟡' if ld > 15 else '🔴'
+            m += f'{shield} Liq mesafesi: <b>{ld:.1f}%</b>\n'
 
-    msg += f'\n<i>İyi geceler 🌙</i>'
-    return msg
+    m += '\n<i>İyi geceler 🌙</i>'
+    return m
+
+def build_weekly_report():
+    log('📆 Haftalık rapor hazırlanıyor...')
+    klines = get_klines('1h', 168) or []
+    if len(klines) < 24:
+        return None
+    open_price = float(klines[0][1])
+    close_price = float(klines[-1][4])
+    change = ((close_price - open_price) / open_price) * 100 if open_price else 0
+    high = max(float(k[2]) for k in klines)
+    low = min(float(k[3]) for k in klines)
+    total_vol = sum(float(k[7]) for k in klines)  # quote volume
+
+    # Haftanın en büyük işlemleri (son 24 saatten örnekleme — API limiti)
+    trades = fetch_trades_window(24)
+    big_buy, big_sell, bc, sc, bv, sv = summarize_trades(trades)
+
+    mc = get_market_cap()
+    fund = get_funding() or {}
+    try:
+        frate = float(fund.get('lastFundingRate', 0)) * 100
+    except:
+        frate = 0.0
+
+    arrow = '📈' if change >= 0 else '📉'
+    dot = '🟢' if change >= 0 else '🔴'
+
+    m = '📆 <b>KGEN HAFTALIK ÖZET</b>\n'
+    m += f'<i>{now_tr().strftime("%d.%m.%Y")} · geçen 7 gün</i>\n'
+    m += '━━━━━━━━━━━━━━━━━\n\n'
+    m += f'<b>{arrow} 7 GÜNLÜK PERFORMANS</b>\n'
+    m += f'{dot} <b>{change:+.2f}%</b>\n'
+    m += f'📂 Hafta başı: <code>${fmt_price(open_price)}</code>\n'
+    m += f'📁 Şimdi: <code>${fmt_price(close_price)}</code>\n'
+    m += f'⬆️ Hafta tepesi: <code>${fmt_price(high)}</code>\n'
+    m += f'⬇️ Hafta dibi: <code>${fmt_price(low)}</code>\n'
+    if low > 0:
+        m += f'📐 Oynaklık aralığı: <b>{((high-low)/low*100):.1f}%</b>\n'
+    m += f'📊 7 günlük hacim: <b>{fmt_usd(total_vol)}</b>\n\n'
+
+    m += '<b>🏆 SON 24 SAATİN EN BÜYÜKLERİ</b>\n'
+    if big_buy['value'] > 0:
+        m += f'🟢 Alış: <b>{fmt_usd(big_buy["value"])}</b> @ ${fmt_price(big_buy["price"])}\n'
+    if big_sell['value'] > 0:
+        m += f'🔴 Satış: <b>{fmt_usd(big_sell["value"])}</b> @ ${fmt_price(big_sell["price"])}\n'
+    m += '\n'
+
+    m += '<b>💸 FUNDING</b>\n'
+    m += f'Anlık oran: <b>{frate:+.4f}%</b> — '
+    m += 'LONG ödüyor 🔴\n\n' if frate > 0 else ('SHORT ödüyor 🟢\n\n' if frate < 0 else 'Nötr\n\n')
+
+    if mc and mc.get('mcap'):
+        m += '<b>💼 MARKET CAP</b>\n'
+        m += f'💵 <b>{fmt_usd(mc["mcap"])}</b>'
+        if mc.get('rank'):
+            m += f' (#{mc["rank"]})'
+        m += '\n\n'
+
+    pnl = calc_pnl(close_price)
+    roe = calc_roe(close_price)
+    ld = liq_distance_pct(close_price)
+    wk_start = STATE.get('week_start_pnl')
+    m += '<b>💼 POZİSYON</b>\n'
+    m += f'💵 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b> · ROE: <b>{roe:+.2f}%</b>\n'
+    if wk_start is not None:
+        diff = pnl - wk_start
+        yon = '📈' if diff >= 0 else '📉'
+        m += f'{yon} Haftalık PnL değişimi: <b>{"+" if diff>=0 else ""}${diff:.2f}</b>\n'
+    if ld is not None:
+        shield = '🟢' if ld > 25 else '🟡' if ld > 15 else '🔴'
+        m += f'{shield} Liq mesafesi: <b>{ld:.1f}%</b>\n'
+    STATE['week_start_pnl'] = pnl
+
+    m += '\n<i>Yeni hafta hayırlı olsun 🚀</i>'
+    return m
 
 # ============================================================
-# SCHEDULER
+# TELEGRAM KOMUTLARI
+# ============================================================
+HELP_TEXT = """📖 <b>KGEN BOT KOMUTLARI</b>
+━━━━━━━━━━━━━━━━━
+
+<b>📊 DURUM</b>
+<code>/durum</code> — Anlık fiyat, PnL, ROE, liq mesafesi
+<code>/liq</code> — Likidasyon detayı ve bant durumu
+<code>/rapor</code> — 4 saatlik raporu şimdi üret
+<code>/hafta</code> — Haftalık özeti şimdi üret
+
+<b>🔔 ALARMLAR</b>
+<code>/alarm 0.25</code> — Fiyat yukarı alarmı
+<code>/alarm -0.15</code> — Fiyat aşağı alarmı
+<code>/alarmlar</code> — Alarm listesi (numaralı)
+<code>/sil 2</code> — 2 numaralı alarmı sil
+
+<b>⚙️ AYARLAR</b>
+<code>/liqfiyat 0.1150</code> — Liq fiyatını güncelle
+<code>/liqbant 0.15 0.143 0.137</code> — Uyarı bantları
+<code>/pozisyon 0.1663 39120 2840.67</code> — Entry/adet/margin
+<code>/esik drift_1h 4</code> — Eşik değeri değiştir
+<code>/esikler</code> — Tüm eşikleri listele
+
+<code>/bilgi</code> — Bu menü"""
+
+def cmd_durum():
+    price = get_price()
+    if not price:
+        return '⚠️ Fiyat alınamadı, tekrar dene.'
+    pnl = calc_pnl(price)
+    roe = calc_roe(price)
+    ld = liq_distance_pct(price)
+    s = get_24h_stats() or {}
+    try:
+        ch24 = float(s.get('priceChangePercent', 0))
+    except:
+        ch24 = 0
+    kl = get_klines('5m', 12) or []
+    ch1h = 0
+    if len(kl) >= 12:
+        o = float(kl[0][1])
+        if o:
+            ch1h = ((price - o) / o) * 100
+
+    dot24 = '🟢' if ch24 >= 0 else '🔴'
+    dot1h = '🟢' if ch1h >= 0 else '🔴'
+    m = '📊 <b>KGEN DURUM</b>\n'
+    m += f'<i>{now_tr().strftime("%d.%m.%Y · %H:%M:%S")}</i>\n'
+    m += '━━━━━━━━━━━━━━━━━\n\n'
+    m += f'💵 Fiyat: <b>${fmt_price(price)}</b>\n'
+    m += f'{dot1h} 1 saat: <b>{ch1h:+.2f}%</b>\n'
+    m += f'{dot24} 24 saat: <b>{ch24:+.2f}%</b>\n\n'
+    m += f'💰 PnL: <b>{"+" if pnl>=0 else ""}${pnl:.2f}</b>\n'
+    m += f'📊 ROE: <b>{roe:+.2f}%</b>\n'
+    m += f'📦 Pozisyon: {fmt_usd(float(CFG.get("pos_qty",0)) * price)}\n\n'
+    if ld is not None:
+        shield = '🟢' if ld > 25 else '🟡' if ld > 15 else '🔴'
+        m += f'{shield} Liq mesafesi: <b>{ld:.1f}%</b> (${fmt_price(CFG.get("liq_price"))})\n'
+    target = float(CFG.get('pos_target', 0))
+    if target > 0:
+        m += f'🎯 Hedef: ${fmt_price(target)} ({((target-price)/price*100):+.1f}% uzakta)\n'
+    alarms = CFG.get('alarms') or []
+    m += f'\n🔔 Aktif alarm: <b>{len(alarms)}</b>'
+    return m
+
+def cmd_liq():
+    price = get_price()
+    if not price:
+        return '⚠️ Fiyat alınamadı.'
+    liq = float(CFG.get('liq_price', 0))
+    bands = sorted([float(b) for b in (CFG.get('liq_bands') or DEFAULT_LIQ_BANDS)], reverse=True)
+    ld = liq_distance_pct(price)
+    labels = ['🟡 Bilgi', '🟠 Dikkat', '🔴 Acil']
+
+    m = '🛡 <b>LİKİDASYON DURUMU</b>\n'
+    m += '━━━━━━━━━━━━━━━━━\n\n'
+    m += f'💵 Anlık fiyat: <b>${fmt_price(price)}</b>\n'
+    m += f'☠️ Liq fiyatı: <b>${fmt_price(liq)}</b>\n'
+    if ld is not None:
+        shield = '🟢' if ld > 25 else '🟡' if ld > 15 else '🔴'
+        m += f'{shield} Mesafe: <b>{ld:.1f}%</b>\n'
+        drop = price - liq
+        m += f'📏 Düşme payı: <b>${drop:.5f}</b>\n'
+    m += '\n<b>UYARI BANTLARI</b>\n'
+    fired = STATE.get('liq_band_fired', {})
+    for i, b in enumerate(bands):
+        lbl = labels[i] if i < len(labels) else '⚠️ Uyarı'
+        if price <= b:
+            durum = '⛔ İÇİNDE'
+        else:
+            uzaklik = ((price - b) / price) * 100
+            durum = f'✅ {uzaklik:.1f}% üstünde'
+        m += f'{lbl}: <code>${fmt_price(b)}</code> — {durum}\n'
+    return m
+
+def cmd_alarm(args):
+    if not args:
+        return '⚠️ Kullanım: <code>/alarm 0.25</code> (yukarı) veya <code>/alarm -0.15</code> (aşağı)'
+    try:
+        val = float(args[0].replace(',', '.'))
+    except:
+        return '⚠️ Geçersiz sayı. Örnek: <code>/alarm 0.25</code>'
+    if val == 0:
+        return '⚠️ Sıfır olamaz.'
+    atype = 'down' if val < 0 else 'up'
+    target = abs(val)
+    alarms = CFG.get('alarms') or []
+    for a in alarms:
+        if a.get('type') == atype and abs(float(a.get('target', 0)) - target) < 1e-9:
+            return f'ℹ️ Bu alarm zaten var: {atype} {fmt_price(target)}'
+    alarms.append({'type': atype, 'target': target})
+    CFG['alarms'] = alarms
+    save_config(CFG)
+    # Tetiklenmiş listesinden temizle (yeniden kurulabilsin)
+    key = f'{atype}:{target}'
+    STATE['fired_alarms'] = [k for k in STATE.get('fired_alarms', []) if k != key]
+    yon = 'aşağı düşerse' if atype == 'down' else 'yukarı geçerse'
+    price = get_price()
+    extra = ''
+    if price:
+        extra = f'\n💵 Anlık fiyat: ${fmt_price(price)}'
+    return (f'✅ <b>Alarm kuruldu</b>\n\n'
+            f'🎯 Fiyat <b>${fmt_price(target)}</b> seviyesini <b>{yon}</b> haber vereceğim.'
+            f'{extra}\n\n📋 Toplam alarm: <b>{len(alarms)}</b>')
+
+def cmd_alarmlar():
+    alarms = CFG.get('alarms') or []
+    if not alarms:
+        return '📭 Kayıtlı alarm yok.\n\nEklemek için: <code>/alarm 0.25</code>'
+    fired = set(STATE.get('fired_alarms', []))
+    price = get_price()
+    m = '🔔 <b>ALARM LİSTESİ</b>\n━━━━━━━━━━━━━━━━━\n\n'
+    for i, a in enumerate(alarms, 1):
+        atype = a.get('type')
+        target = float(a.get('target', 0))
+        key = f'{atype}:{target}'
+        if atype == 'pnl':
+            desc = f'PnL {"+" if target>=0 else "-"}${abs(target):.2f}'
+            icon = '💰'
+        else:
+            icon = '📈' if atype == 'up' else '📉'
+            desc = f'${fmt_price(target)} {"üstü" if atype=="up" else "altı"}'
+        durum = ' <i>(tetiklendi)</i>' if key in fired else ''
+        mesafe = ''
+        if price and atype in ('up', 'down'):
+            d = ((target - price) / price) * 100
+            mesafe = f' · {d:+.1f}%'
+        m += f'<b>{i}.</b> {icon} {desc}{mesafe}{durum}\n'
+    m += f'\n🗑 Silmek için: <code>/sil 1</code>'
+    if price:
+        m += f'\n💵 Anlık: ${fmt_price(price)}'
+    return m
+
+def cmd_sil(args):
+    if not args:
+        return '⚠️ Kullanım: <code>/sil 2</code>\n\nNumaraları görmek için: <code>/alarmlar</code>'
+    try:
+        idx = int(args[0])
+    except:
+        return '⚠️ Geçersiz numara.'
+    alarms = CFG.get('alarms') or []
+    if idx < 1 or idx > len(alarms):
+        return f'⚠️ 1 ile {len(alarms)} arasında bir numara ver.'
+    removed = alarms.pop(idx - 1)
+    CFG['alarms'] = alarms
+    save_config(CFG)
+    key = f'{removed.get("type")}:{float(removed.get("target",0))}'
+    STATE['fired_alarms'] = [k for k in STATE.get('fired_alarms', []) if k != key]
+    return (f'🗑 <b>Alarm silindi</b>\n\n'
+            f'{removed.get("type")} · ${fmt_price(removed.get("target"))}\n\n'
+            f'📋 Kalan alarm: <b>{len(alarms)}</b>')
+
+def cmd_liqfiyat(args):
+    if not args:
+        return (f'⚠️ Kullanım: <code>/liqfiyat 0.1150</code>\n\n'
+                f'Mevcut: <b>${fmt_price(CFG.get("liq_price"))}</b>')
+    try:
+        val = float(args[0].replace(',', '.'))
+    except:
+        return '⚠️ Geçersiz sayı.'
+    if val <= 0:
+        return '⚠️ Pozitif olmalı.'
+    old = CFG.get('liq_price')
+    CFG['liq_price'] = val
+    save_config(CFG)
+    STATE['liq_band_fired'] = {}
+    price = get_price()
+    m = f'✅ <b>Liq fiyatı güncellendi</b>\n\n'
+    m += f'Eski: ${fmt_price(old)}\nYeni: <b>${fmt_price(val)}</b>\n'
+    if price:
+        d = ((price - val) / price) * 100
+        m += f'\n💵 Anlık: ${fmt_price(price)}\n📏 Mesafe: <b>{d:.1f}%</b>'
+    m += '\n\n⚠️ Uyarı bantlarını da güncellemek istersen:\n<code>/liqbant 0.15 0.143 0.137</code>'
+    return m
+
+def cmd_liqbant(args):
+    if len(args) < 1:
+        cur = CFG.get('liq_bands') or DEFAULT_LIQ_BANDS
+        return ('⚠️ Kullanım: <code>/liqbant 0.15 0.143 0.137</code>\n\n'
+                f'Mevcut: {", ".join("$"+fmt_price(b) for b in cur)}')
+    try:
+        vals = [float(a.replace(',', '.')) for a in args]
+    except:
+        return '⚠️ Geçersiz sayı(lar).'
+    vals = sorted(vals, reverse=True)
+    CFG['liq_bands'] = vals
+    save_config(CFG)
+    STATE['liq_band_fired'] = {}
+    labels = ['🟡 Bilgi', '🟠 Dikkat', '🔴 Acil']
+    m = '✅ <b>Uyarı bantları güncellendi</b>\n\n'
+    for i, v in enumerate(vals):
+        lbl = labels[i] if i < len(labels) else '⚠️ Uyarı'
+        m += f'{lbl}: <code>${fmt_price(v)}</code>\n'
+    return m
+
+def cmd_pozisyon(args):
+    if len(args) < 3:
+        return ('⚠️ Kullanım: <code>/pozisyon ENTRY ADET MARGIN</code>\n'
+                'Örnek: <code>/pozisyon 0.1663 39120 2840.67</code>\n\n'
+                f'Mevcut:\nEntry: {fmt_price(CFG.get("pos_entry"))}\n'
+                f'Adet: {float(CFG.get("pos_qty",0)):,.0f}\n'
+                f'Margin: ${float(CFG.get("pos_margin",0)):.2f}')
+    try:
+        entry = float(args[0].replace(',', '.'))
+        qty = float(args[1].replace(',', '.'))
+        margin = float(args[2].replace(',', '.'))
+    except:
+        return '⚠️ Geçersiz sayı(lar).'
+    CFG['pos_entry'] = entry
+    CFG['pos_qty'] = qty
+    CFG['pos_margin'] = margin
+    save_config(CFG)
+    price = get_price()
+    m = '✅ <b>Pozisyon güncellendi</b>\n\n'
+    m += f'📍 Entry: <b>${fmt_price(entry)}</b>\n'
+    m += f'📦 Adet: <b>{qty:,.0f}</b> KGEN\n'
+    m += f'💵 Margin: <b>${margin:.2f}</b>\n'
+    if price:
+        m += f'\n💰 Yeni PnL: <b>{"+" if calc_pnl(price)>=0 else ""}${calc_pnl(price):.2f}</b>\n'
+        m += f'📊 Yeni ROE: <b>{calc_roe(price):+.2f}%</b>'
+    m += '\n\n⚠️ Liq fiyatın da değiştiyse: <code>/liqfiyat YENİ</code>'
+    return m
+
+def cmd_esik(args):
+    th = CFG.setdefault('thresholds', dict(DEFAULT_THRESHOLDS))
+    if len(args) < 2:
+        return ('⚠️ Kullanım: <code>/esik drift_1h 4</code>\n\n'
+                'Listeyi görmek için: <code>/esikler</code>')
+    key = args[0]
+    if key not in DEFAULT_THRESHOLDS:
+        return f'⚠️ Bilinmeyen eşik: <code>{key}</code>\n\n<code>/esikler</code> ile listeye bak.'
+    try:
+        val = float(args[1].replace(',', '.'))
+    except:
+        return '⚠️ Geçersiz sayı.'
+    old = th.get(key)
+    th[key] = val
+    save_config(CFG)
+    return f'✅ <b>{key}</b>: {old} → <b>{val}</b>'
+
+def cmd_esikler():
+    th = CFG.get('thresholds', DEFAULT_THRESHOLDS)
+    aciklama = {
+        'drift_30m': '30 dk toplam değişim eşiği (%)',
+        'drift_1h': '1 saat toplam değişim eşiği (%)',
+        'drift_4h': '4 saat toplam değişim eşiği (%)',
+        'streak_candles': 'Ardışık mum sayısı',
+        'streak_min_move': 'Seri için min. toplam hareket (%)',
+        'drawdown_levels': 'Geri çekilme kademeleri (%)',
+        'whale_huge': 'Süper balina eşiği ($)',
+        'liq_big': 'Likidasyon bildirim eşiği ($)',
+        'price_spike': 'Ani 5dk hareket eşiği (%)',
+        'volume_spike_x': 'Hacim spike katsayısı (x)',
+    }
+    m = '⚙️ <b>EŞİK DEĞERLERİ</b>\n━━━━━━━━━━━━━━━━━\n\n'
+    for k in DEFAULT_THRESHOLDS:
+        v = th.get(k, DEFAULT_THRESHOLDS[k])
+        m += f'<code>{k}</code> = <b>{v}</b>\n<i>{aciklama.get(k,"")}</i>\n\n'
+    m += 'Değiştirmek için: <code>/esik drift_1h 4</code>'
+    return m
+
+def handle_command(text):
+    parts = text.strip().split()
+    if not parts:
+        return None
+    cmd = parts[0].lower().lstrip('/')
+    if '@' in cmd:
+        cmd = cmd.split('@')[0]
+    args = parts[1:]
+
+    if cmd in ('bilgi', 'yardim', 'yardım', 'help', 'start', 'komutlar'):
+        return HELP_TEXT
+    if cmd == 'durum':
+        return cmd_durum()
+    if cmd == 'liq':
+        return cmd_liq()
+    if cmd == 'rapor':
+        tg_send('⏳ 4 saatlik rapor hazırlanıyor, biraz sürebilir...')
+        r = build_4h_report()
+        return r or '⚠️ Rapor oluşturulamadı.'
+    if cmd == 'hafta':
+        tg_send('⏳ Haftalık özet hazırlanıyor...')
+        r = build_weekly_report()
+        return r or '⚠️ Rapor oluşturulamadı.'
+    if cmd == 'gunluk' or cmd == 'günlük':
+        tg_send('⏳ Günlük özet hazırlanıyor...')
+        r = build_daily_report()
+        return r or '⚠️ Rapor oluşturulamadı.'
+    if cmd == 'alarm':
+        return cmd_alarm(args)
+    if cmd in ('alarmlar', 'liste'):
+        return cmd_alarmlar()
+    if cmd == 'sil':
+        return cmd_sil(args)
+    if cmd == 'liqfiyat':
+        return cmd_liqfiyat(args)
+    if cmd == 'liqbant':
+        return cmd_liqbant(args)
+    if cmd == 'pozisyon':
+        return cmd_pozisyon(args)
+    if cmd == 'esik' or cmd == 'eşik':
+        return cmd_esik(args)
+    if cmd in ('esikler', 'eşikler'):
+        return cmd_esikler()
+    return f'❓ Bilinmeyen komut: <code>/{cmd}</code>\n\n<code>/bilgi</code> ile komutları gör.'
+
+def tg_poll_thread():
+    """Telegram komutlarını dinler."""
+    log('💬 Telegram komut dinleyici başladı')
+    my_chat = str(CFG.get('tg_chat', ''))
+    while True:
+        try:
+            offset = STATE.get('tg_offset', 0)
+            updates = tg_get_updates(offset, timeout=25)
+            for u in updates:
+                STATE['tg_offset'] = u.get('update_id', 0) + 1
+                msg = u.get('message') or u.get('edited_message') or {}
+                chat_id = str((msg.get('chat') or {}).get('id', ''))
+                text = msg.get('text', '')
+                if not text:
+                    continue
+                # Sadece yetkili sohbete cevap ver
+                if my_chat and chat_id != my_chat:
+                    log(f'⛔ Yetkisiz sohbet: {chat_id}')
+                    continue
+                if not text.startswith('/'):
+                    continue
+                log(f'💬 Komut: {text}')
+                try:
+                    reply = handle_command(text)
+                    if reply:
+                        tg_send(reply)
+                except Exception as e:
+                    log(f'Komut hata: {e}')
+                    tg_send(f'⚠️ Komut işlenirken hata: {str(e)[:100]}')
+                save_state(STATE)
+        except Exception as e:
+            log(f'TG poll hata: {e}')
+            time.sleep(5)
+
+# ============================================================
+# ZAMANLAMA
 # ============================================================
 REPORT_HOURS = [7, 11, 15, 19, 23]
-DAILY_HOUR = 0
 
-def should_send_4h_report(state):
+def check_scheduled():
     n = now_tr()
-    if n.hour not in REPORT_HOURS:
-        return False
-    tag = n.strftime("%Y-%m-%d_%H")
-    return tag != state.get('last_4h_report', '')
-
-def should_send_daily(state):
-    n = now_tr()
-    if n.hour != DAILY_HOUR:
-        return False
-    tag = n.strftime("%Y-%m-%d")
-    return tag != state.get('last_daily_report', '')
-
-def mark_4h_sent(state):
-    state['last_4h_report'] = now_tr().strftime("%Y-%m-%d_%H")
-
-def mark_daily_sent(state):
-    state['last_daily_report'] = now_tr().strftime("%Y-%m-%d")
-
-# ============================================================
-# MAIN
-# ============================================================
-def main():
-    log(f'🚀 KGEN Monitor v2 (Bybit) başladı · TR: {now_tr().strftime("%Y-%m-%d %H:%M")}')
-
-    if not TG_TOKEN or not TG_CHAT:
-        log('❌ TG_TOKEN ve TG_CHAT secrets gerekli — çıkıyorum')
-        sys.exit(1)
-
-    state = load_state()
-
-    price = get_price()
-    if price is None:
-        log('⚠️ Bybit fiyat alınamadı, devam etmiyoruz')
-        sys.exit(0)
-    pnl = (price - POS_ENTRY) * POS_QTY
-    log(f'💵 Fiyat: ${fmt_price(price)} | PnL: ${pnl:+.2f}')
-
-    # Anlık bildirimler
-    try: check_alarms(state, price, pnl)
-    except Exception as e: log(f'check_alarms hata: {e}')
-
-    try: check_huge_whales(state)
-    except Exception as e: log(f'check_huge_whales hata: {e}')
-
-    try: check_anomalies(state)
-    except Exception as e: log(f'check_anomalies hata: {e}')
 
     # 4 saatlik rapor
-    if should_send_4h_report(state):
-        try:
+    if n.hour in REPORT_HOURS:
+        tag = n.strftime('%Y-%m-%d_%H')
+        if STATE.get('last_4h_report') != tag:
             r = build_4h_report()
             if r and tg_send(r):
-                mark_4h_sent(state)
+                STATE['last_4h_report'] = tag
                 log('✅ 4 saatlik rapor gönderildi')
-        except Exception as e:
-            log(f'4h hata: {e}')
 
-    # Günlük rapor
-    if should_send_daily(state):
-        try:
+    # Günlük özet 00:00
+    if n.hour == 0:
+        tag = n.strftime('%Y-%m-%d')
+        if STATE.get('last_daily_report') != tag:
             r = build_daily_report()
             if r and tg_send(r):
-                mark_daily_sent(state)
+                STATE['last_daily_report'] = tag
                 log('✅ Günlük rapor gönderildi')
-        except Exception as e:
-            log(f'daily hata: {e}')
 
-    save_state(state)
-    log('✅ Bitti')
+    # Haftalık özet — Pazartesi 03:00
+    if n.weekday() == 0 and n.hour == 3:
+        tag = n.strftime('%Y-W%W')
+        if STATE.get('last_weekly_report') != tag:
+            r = build_weekly_report()
+            if r and tg_send(r):
+                STATE['last_weekly_report'] = tag
+                log('✅ Haftalık rapor gönderildi')
+
+# ============================================================
+# ANA DÖNGÜ
+# ============================================================
+def main_loop():
+    log('🔄 Ana döngü başladı')
+    last_whale_check = 0
+    last_save = 0
+    last_kline_check = 0
+    tick = 0
+
+    while True:
+        try:
+            tick += 1
+            now = time.time()
+
+            price = get_price()
+            if price:
+                check_alarms(price)
+                check_liq_bands(price)
+
+            # Hareket analizi — 60 saniyede bir
+            if now - last_kline_check > 60:
+                last_kline_check = now
+                klines = get_klines('5m', 48)
+                if klines:
+                    signals = analyze_movement(klines)
+                    if signals and price:
+                        send_movement_alert(signals, price)
+
+            # Balina kontrolü (REST yedek) — 3 dakikada bir
+            if now - last_whale_check > 180:
+                last_whale_check = now
+                try:
+                    check_whales_rest()
+                except Exception as e:
+                    log(f'Balina kontrol hata: {e}')
+
+            # Zamanlanmış raporlar
+            try:
+                check_scheduled()
+            except Exception as e:
+                log(f'Rapor kontrol hata: {e}')
+
+            # State kaydet — 60 saniyede bir
+            if now - last_save > 60:
+                last_save = now
+                save_state(STATE)
+
+            if tick % 60 == 0:
+                p = f'${fmt_price(price)}' if price else '?'
+                log(f'💓 Çalışıyor · fiyat {p} · tick {tick}')
+
+        except Exception as e:
+            log(f'Ana döngü hata: {e}')
+
+        time.sleep(10)
+
+# ============================================================
+# SYSTEMD KURULUMU
+# ============================================================
+SERVICE_TEMPLATE = """[Unit]
+Description=KGEN Telegram Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory={workdir}
+ExecStart={python} {script}
+Restart=always
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+def do_install():
+    import subprocess
+    print('=' * 55)
+    print('  KGEN MONITOR — SERVİS KURULUMU')
+    print('=' * 55)
+
+    if os.geteuid() != 0:
+        print('❌ root olarak çalıştırman lazım.')
+        sys.exit(1)
+
+    # websocket-client kontrolü
+    if not HAS_WS:
+        print('\n📦 websocket-client kuruluyor...')
+        subprocess.run([sys.executable, '-m', 'pip', 'install',
+                        'websocket-client', '--break-system-packages', '-q'])
+        print('   ✅ tamam')
+
+    content = SERVICE_TEMPLATE.format(
+        workdir=str(SCRIPT_DIR),
+        python=sys.executable,
+        script=str(SCRIPT_PATH))
+
+    print(f'\n📝 Servis dosyası yazılıyor: {SERVICE_FILE}')
+    with open(SERVICE_FILE, 'w') as f:
+        f.write(content)
+    print('   ✅ tamam')
+
+    print('\n🔄 systemd yeniden yükleniyor...')
+    subprocess.run(['systemctl', 'daemon-reload'])
+    print('   ✅ tamam')
+
+    print(f'\n⚙️  Servis etkinleştiriliyor (açılışta otomatik başlar)...')
+    subprocess.run(['systemctl', 'enable', SERVICE_NAME], capture_output=True)
+    print('   ✅ tamam')
+
+    print('\n🛑 Eski cron kaydı kaldırılıyor...')
+    try:
+        cur = subprocess.run(['crontab', '-l'], capture_output=True, text=True)
+        if cur.returncode == 0 and 'monitor.py' in cur.stdout:
+            lines = [l for l in cur.stdout.splitlines()
+                     if 'monitor.py' not in l]
+            new_cron = '\n'.join(lines).strip() + '\n'
+            p = subprocess.Popen(['crontab', '-'], stdin=subprocess.PIPE, text=True)
+            p.communicate(new_cron)
+            print('   ✅ cron satırı kaldırıldı')
+        else:
+            print('   ℹ️  cron kaydı bulunamadı, atlandı')
+    except Exception as e:
+        print(f'   ⚠️  cron temizlenemedi: {e}')
+
+    print(f'\n🚀 Servis başlatılıyor...')
+    subprocess.run(['systemctl', 'restart', SERVICE_NAME])
+    time.sleep(4)
+
+    r = subprocess.run(['systemctl', 'is-active', SERVICE_NAME],
+                       capture_output=True, text=True)
+    status = r.stdout.strip()
+
+    print('\n' + '=' * 55)
+    if status == 'active':
+        print('  ✅ KURULUM TAMAM — SERVİS ÇALIŞIYOR')
+    else:
+        print(f'  ⚠️  SERVİS DURUMU: {status}')
+    print('=' * 55)
+    print(f"""
+FAYDALI KOMUTLAR:
+
+  Durum        : systemctl status {SERVICE_NAME}
+  Canlı log    : journalctl -u {SERVICE_NAME} -f
+  Son 50 satır : journalctl -u {SERVICE_NAME} -n 50
+  Yeniden başlat: systemctl restart {SERVICE_NAME}
+  Durdur       : systemctl stop {SERVICE_NAME}
+  Başlat       : systemctl start {SERVICE_NAME}
+
+Telegram'da <code>/bilgi</code> yaz, komutları gör.
+""")
+    if status == 'active':
+        tg_send('✅ <b>KGEN Monitor v3 aktif</b>\n\n'
+                'Sürekli servis olarak çalışıyor.\n\n'
+                '<b>Yenilikler:</b>\n'
+                '• Yavaş fiyat hareketi tespiti\n'
+                '• Likidasyon yakınlık uyarıları\n'
+                '• Canlı likidasyon takibi\n'
+                '• Telegram komutları\n'
+                '• Haftalık özet (Pazartesi 03:00)\n\n'
+                '<code>/bilgi</code> yaz, komutlara bak.')
+
+def do_test():
+    print('=' * 55)
+    print('  TEST ÇALIŞTIRMASI')
+    print('=' * 55)
+    price = get_price()
+    print(f'\n💵 Fiyat: {price}')
+    if not price:
+        print('❌ Binance erişimi yok!')
+        return
+    print(f'💰 PnL: {calc_pnl(price):+.2f}')
+    print(f'📊 ROE: {calc_roe(price):+.2f}%')
+    ld = liq_distance_pct(price)
+    print(f'🛡 Liq mesafesi: {ld:.1f}%' if ld else '🛡 Liq: -')
+    print(f'\n📡 WebSocket modülü: {"✅ var" if HAS_WS else "❌ yok"}')
+    print('\n📤 Telegram test mesajı gönderiliyor...')
+    test_msg = (f'🧪 <b>Test</b>\n\n'
+                f'Fiyat: ${fmt_price(price)}\n'
+                f'PnL: {"+" if calc_pnl(price)>=0 else ""}${calc_pnl(price):.2f}\n')
+    if ld is not None:
+        test_msg += f'Liq mesafesi: {ld:.1f}%'
+    ok = tg_send(test_msg)
+    print('   ✅ gönderildi' if ok else '   ❌ başarısız')
+    print('\n📊 Hareket analizi test ediliyor...')
+    kl = get_klines('5m', 48)
+    if kl:
+        sig = analyze_movement(kl)
+        print(f'   {len(sig)} sinyal bulundu')
+        for s in sig:
+            print(f'   • [{s["kind"]}] {s["text"][:70]}')
+    print('\n✅ Test bitti')
+
+# ============================================================
+# GİRİŞ
+# ============================================================
+def main():
+    global CFG, STATE
+
+    if '--install' in sys.argv:
+        CFG = load_config()
+        do_install()
+        return
+
+    CFG = load_config()
+    STATE = load_state()
+
+    if '--test' in sys.argv:
+        do_test()
+        return
+
+    log('=' * 50)
+    log('🚀 KGEN Monitor v3 — Sürekli Servis')
+    log(f'   Fiyat kaynağı: Binance Futures')
+    log(f'   Liq fiyatı: ${fmt_price(CFG.get("liq_price"))}')
+    log(f'   Uyarı bantları: {CFG.get("liq_bands")}')
+    log(f'   Aktif alarm: {len(CFG.get("alarms") or [])}')
+    log(f'   WebSocket: {"aktif" if HAS_WS else "KAPALI (websocket-client yok)"}')
+    log('=' * 50)
+
+    if not CFG.get('tg_token') or 'BURAYA' in str(CFG.get('tg_token')):
+        log('❌ config.json içinde Telegram ayarı yok')
+        sys.exit(1)
+
+    # İş parçacıkları
+    threading.Thread(target=tg_poll_thread, daemon=True).start()
+    if HAS_WS:
+        threading.Thread(target=ws_thread, daemon=True).start()
+
+    try:
+        main_loop()
+    except KeyboardInterrupt:
+        log('⏹  Durduruluyor...')
+        save_state(STATE)
 
 if __name__ == '__main__':
     main()
