@@ -1175,9 +1175,9 @@ HELP_TEXT_TMPL = """📖 <b>{coin} BOT KOMUTLARI</b>
 <code>/sil 2</code> — 2 numaralı alarmı sil
 
 <b>⚙️ AYARLAR</b>
-<code>/liqfiyat 0.1150</code> — Liq fiyatını güncelle
-<code>/liqbant 0.15 0.143 0.137</code> — Uyarı bantları
-<code>/pozisyon 0.1663 39120 2840.67</code> — Entry/adet/margin
+<code>/liqfiyat 0.1150</code> — Liq güncelle (bantlar otomatik)
+<code>/liqbant 0.15 0.143 0.137</code> — Bantları elle ayarla
+<code>/pozisyon 0.1663 39120 2840.67 0.1210</code> — Entry/adet/margin/liq (hepsi tek seferde)
 <code>/hedef 0.40</code> — Hedef fiyatı güncelle
 <code>/esik drift_1h 4</code> — Eşik değeri değiştir
 <code>/esikler</code> — Tüm eşikleri listele
@@ -1331,6 +1331,41 @@ def cmd_sil(args):
             f'{removed.get("type")} · ${fmt_price(removed.get("target"))}\n\n'
             f'📋 Kalan alarm: <b>{len(alarms)}</b>')
 
+
+# ============================================================
+# OTOMATİK LİQ BANTLARI
+# Bantlar, anlık fiyat ile liq arasındaki mesafenin
+# %60 (bilgi), %40 (dikkat), %22 (acil) noktalarına kurulur.
+# ============================================================
+AUTO_BAND_FRACS = (0.60, 0.40, 0.22)
+
+def auto_liq_bands(liq, price):
+    """Liq ve anlık fiyattan 3 uyarı bandı üretir. Fiyat liq'in üstünde değilse None."""
+    try:
+        liq = float(liq); price = float(price)
+    except:
+        return None
+    if liq <= 0 or price <= liq:
+        return None
+    gap = price - liq
+    return [round(liq + gap * f, PRICE_DEC) for f in AUTO_BAND_FRACS]
+
+def apply_auto_bands(liq):
+    """Bantları hesaplayıp kaydeder, tetiklenmiş bant hafızasını sıfırlar. Mesaj satırları döner."""
+    price = get_price()
+    bands = auto_liq_bands(liq, price) if price else None
+    if not bands:
+        return ''
+    CFG['liq_bands'] = bands
+    save_config(CFG)
+    STATE['liq_band_fired'] = {}
+    labels = ['🟡 Bilgi', '🟠 Dikkat', '🔴 Acil']
+    m = '\n\n🛡 <b>Uyarı bantları otomatik ayarlandı</b>\n'
+    for i, b in enumerate(bands):
+        m += f'{labels[i]}: <code>${fmt_price(b)}</code>\n'
+    m += '<i>Elle ayarlamak istersen: /liqbant</i>'
+    return m
+
 def cmd_liqfiyat(args):
     if not args:
         return (f'⚠️ Kullanım: <code>/liqfiyat 0.1150</code>\n\n'
@@ -1351,7 +1386,7 @@ def cmd_liqfiyat(args):
     if price:
         d = ((price - val) / price) * 100
         m += f'\n💵 Anlık: ${fmt_price(price)}\n📏 Mesafe: <b>{d:.1f}%</b>'
-    m += '\n\n⚠️ Uyarı bantlarını da güncellemek istersen:\n<code>/liqbant 0.15 0.143 0.137</code>'
+    m += apply_auto_bands(val)
     return m
 
 def cmd_liqbant(args):
@@ -1376,8 +1411,9 @@ def cmd_liqbant(args):
 
 def cmd_pozisyon(args):
     if len(args) < 3:
-        return ('⚠️ Kullanım: <code>/pozisyon ENTRY ADET MARGIN</code>\n'
-                'Örnek: <code>/pozisyon 0.1663 39120 2840.67</code>\n\n'
+        return ('⚠️ Kullanım: <code>/pozisyon ENTRY ADET MARGIN [LİQ]</code>\n'
+                'Örnek: <code>/pozisyon 0.1663 39120 2840.67 0.1210</code>\n'
+                '<i>Liq yazarsan uyarı bantları da otomatik ayarlanır.</i>\n\n'
                 f'Mevcut:\nEntry: {fmt_price(CFG.get("pos_entry"))}\n'
                 f'Adet: {float(CFG.get("pos_qty",0)):,.0f}\n'
                 f'Margin: ${float(CFG.get("pos_margin",0)):.2f}')
@@ -1385,8 +1421,11 @@ def cmd_pozisyon(args):
         entry = float(args[0].replace(',', '.'))
         qty = float(args[1].replace(',', '.'))
         margin = float(args[2].replace(',', '.'))
+        new_liq = float(args[3].replace(',', '.')) if len(args) >= 4 else None
     except:
         return '⚠️ Geçersiz sayı(lar).'
+    if new_liq is not None and new_liq <= 0:
+        return '⚠️ Liq pozitif olmalı.'
     CFG['pos_entry'] = entry
     CFG['pos_qty'] = qty
     CFG['pos_margin'] = margin
@@ -1399,7 +1438,14 @@ def cmd_pozisyon(args):
     if price:
         m += f'\n💰 Yeni PnL: <b>{fmt_pnl(calc_pnl(price))}</b>\n'
         m += f'📊 Yeni ROE: <b>{calc_roe(price):+.2f}%</b>'
-    m += '\n\n⚠️ Liq fiyatın da değiştiyse: <code>/liqfiyat YENİ</code>'
+    if new_liq is not None:
+        CFG['liq_price'] = new_liq
+        save_config(CFG)
+        STATE['liq_band_fired'] = {}
+        m += f'\n☠️ Liq: <b>${fmt_price(new_liq)}</b>'
+        m += apply_auto_bands(new_liq)
+    else:
+        m += '\n\n⚠️ Liq fiyatın da değiştiyse: <code>/liqfiyat YENİ</code>'
     return m
 
 def cmd_hedef(args):
